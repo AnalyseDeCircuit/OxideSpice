@@ -483,7 +483,11 @@ jobs:
             echo "GitHub Release ${RELEASE_TAG} already exists" >&2
             exit 1
           fi
+          notes=(--notes "Versioned OxideSpice helper artifacts for six supported targets.")
+          if [[ -f "release/notes/$RELEASE_TAG.md" ]]; then
+            notes=(--notes-file "release/notes/$RELEASE_TAG.md")
+          fi
           gh release create "$RELEASE_TAG" release-assets/* \
             --verify-tag \
             --title "OxideSpice ${RELEASE_TAG}" \
-            --notes "Versioned full-capability OxideSpice helper artifacts for six supported targets."
+            "${notes[@]}"
