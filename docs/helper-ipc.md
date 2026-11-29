@@ -49,6 +49,8 @@ A plain TCP `Connect` then uses:
 {"type":"connect","options":{"endpoint":{"type":"tcp","host":"127.0.0.1","port":5900},"ticket":"","transportSecurity":{"type":"plain"},"sasl":null}}
 ```
 
+To subscribe to optional channels for this connection, add a `subscriptions` object inside `options`. For example, `"subscriptions":{"playback":true,"record":false,"usbredir":true,"smartcard":false}` requests playback and USB redirection only. Omitted flags default to false; omitting the object keeps all four off, as in v0.1.3. These flags are set at connect time. Use the channel IDs in `connected` for the channels the server actually offers. Subscribing does not start microphone capture or attach a USB device or reader. A helper built without a requested USB or smartcard backend rejects the connection as a configuration error.
+
 The helper emits `connecting`, then either a categorized `error` and `failed`, or these successful
 events in order:
 

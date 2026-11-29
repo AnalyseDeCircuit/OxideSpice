@@ -406,7 +406,18 @@ fn build_connect_options(
         ticket,
         transport_security,
         sasl,
+        subscriptions,
     } = options;
+    if subscriptions.usbredir && !cfg!(feature = "usbredir") {
+        return Err(HelperRuntimeError::Configuration(
+            "USB redirection support is not compiled".to_owned(),
+        ));
+    }
+    if subscriptions.smartcard && !cfg!(feature = "smartcard") {
+        return Err(HelperRuntimeError::Configuration(
+            "Smartcard support is not compiled".to_owned(),
+        ));
+    }
     let mut connect_options = match endpoint {
         HelperEndpoint::Tcp { host, port } => {
             ConnectOptions::new(host, port, TicketSecret::new(ticket.into_inner()))
@@ -423,13 +434,11 @@ fn build_connect_options(
         }
     };
     connect_options.enable_gl_scanout = false;
-    // The helper does not consume optional SPICE channels yet. Linking them lets an
-    // unsubscribed side channel fail and abort the whole session, so leave them unlinked.
     connect_options.subscriptions = ChannelSubscriptions {
-        playback: false,
-        record: false,
-        usbredir: false,
-        smartcard: false,
+        playback: subscriptions.playback,
+        record: subscriptions.record,
+        usbredir: subscriptions.usbredir,
+        smartcard: subscriptions.smartcard,
     };
     connect_options.transport_security = match transport_security {
         HelperTransportSecurity::Plain => TransportSecurity::Plain,
@@ -2141,6 +2150,70 @@ fn input_error(error: InputSendError) -> String {
 
 fn agent_error(error: AgentSendError) -> String {
     error.to_string()
+}
+
+#[cfg(test)]
+mod subscription_tests {
+    use super::*;
+    use oxide_spice_helper_protocol::read_request;
+
+    #[test]
+    fn connect_links_only_requested_channel_families() {
+        for (fields, expected) in [
+            ("", [false; 4]),
+            (r#","subscriptions":{}"#, [false; 4]),
+            (
+                r#","subscriptions":{"playback":true}"#,
+                [true, false, false, false],
+            ),
+            (
+                r#","subscriptions":{"record":true}"#,
+                [false, true, false, false],
+            ),
+            (
+                r#","subscriptions":{"usbredir":true}"#,
+                [false, false, true, false],
+            ),
+            (
+                r#","subscriptions":{"smartcard":true}"#,
+                [false, false, false, true],
+            ),
+            (
+                r#","subscriptions":{"playback":false,"record":true,"usbredir":true,"smartcard":false}"#,
+                [false, true, true, false],
+            ),
+        ] {
+            let request = format!(
+                r#"{{"type":"connect","options":{{"endpoint":{{"type":"tcp","host":"localhost","port":5900}},"ticket":""{fields}}}}}"#
+            );
+            let Some(HelperRequest::Connect { options }) =
+                read_request(&mut std::io::Cursor::new(format!("{request}\n"))).unwrap()
+            else {
+                panic!("expected Connect")
+            };
+            let result = build_connect_options(options);
+            if (expected[2] && !cfg!(feature = "usbredir"))
+                || (expected[3] && !cfg!(feature = "smartcard"))
+            {
+                assert!(
+                    matches!(result, Err(HelperRuntimeError::Configuration(_))),
+                    "{fields}"
+                );
+            } else {
+                let actual = result.unwrap().subscriptions;
+                assert_eq!(
+                    [
+                        actual.playback,
+                        actual.record,
+                        actual.usbredir,
+                        actual.smartcard
+                    ],
+                    expected,
+                    "{fields}"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]

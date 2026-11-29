@@ -96,6 +96,16 @@ fn default_sasl_service() -> String {
     "spice".to_owned()
 }
 
+/// Optional channel families the host will consume on this connection.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HelperChannelSubscriptions {
+    pub playback: bool,
+    pub record: bool,
+    pub usbredir: bool,
+    pub smartcard: bool,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HelperConnectOptions {
@@ -104,6 +114,8 @@ pub struct HelperConnectOptions {
     #[serde(default = "plain_transport_security")]
     pub transport_security: HelperTransportSecurity,
     pub sasl: Option<HelperSasl>,
+    #[serde(default)]
+    pub subscriptions: HelperChannelSubscriptions,
 }
 
 fn plain_transport_security() -> HelperTransportSecurity {
@@ -1376,6 +1388,7 @@ mod tests {
                     port: 5900,
                 },
                 ticket: HelperSecret::new("ticket-secret"),
+                subscriptions: Default::default(),
                 transport_security: HelperTransportSecurity::Plain,
                 sasl: Some(HelperSasl::Password {
                     hostname: "example.test".to_owned(),

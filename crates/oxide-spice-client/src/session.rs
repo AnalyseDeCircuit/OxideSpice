@@ -3904,6 +3904,7 @@ mod tests {
         assert!(session.take_playback_packets().is_none());
         assert!(session.take_record_channels().is_empty());
         assert!(session.take_usbredir_channels().is_empty());
+        assert!(session.take_smartcard_channels().is_empty());
 
         server.await.expect("fake server task");
         // The session's Display task is still running after the observation

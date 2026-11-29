@@ -46,6 +46,8 @@ Kerberos。
 {"type":"connect","options":{"endpoint":{"type":"tcp","host":"127.0.0.1","port":5900},"ticket":"","transportSecurity":{"type":"plain"},"sasl":null}}
 ```
 
+在 `options` 内加上 `subscriptions`，即可为这一次连接选择通道。例如 `"subscriptions":{"playback":true,"record":false,"usbredir":true,"smartcard":false}` 只订阅播放和 USB 重定向。省略的开关默认为关闭；不传整个对象时，四项都关闭，与 v0.1.3 一致。订阅在连接时生效，可用通道以 `connected` 事件返回的 ID 为准。订阅不会自动采集麦克风、挂载 USB 设备或连接读卡器。若 helper 未编译所请求的 USB 或智能卡后端，会返回配置错误。
+
 helper 先发送 `connecting`。连接失败时发送带分类的 `error` 和 `failed`；连接成功时按
 以下顺序发送事件：
 
