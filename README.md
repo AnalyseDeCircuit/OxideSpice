@@ -41,6 +41,8 @@ OxideSpice is licensed under [Apache-2.0](LICENSE).
 | `oxide-spice-helper-protocol` | Versioned, bounded helper IPC types and codecs shared with host applications. Pure Rust with no native dependency. |
 | `oxide-spice-helper` | Standalone stdio process plus host-owned WebDAV, USB/libusb, and PC/SC integrations. |
 
+For Proxmox, pass the downloaded `.vv` contents to `HelperConnectOptions::from_proxmox_vv`. Hosts can use [`oxide-spice-plugin-devices`](crates/oxide-spice-plugin-devices) for local playback, microphone capture and explicit USB/reader selection. The helper itself does not depend on a local audio device.
+
 OxideSpice does not depend on a UI framework or application-specific host types.
 
 ## Native dependency boundaries

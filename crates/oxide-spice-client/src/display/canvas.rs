@@ -7,9 +7,8 @@ use oxide_spice_protocol::{
 };
 
 use super::{
-    Bounds, OwnedCompositePixels, PreparedCompositeImage, SurfaceData, SurfaceHandle,
-    image_rect_bounds, protocol_value_error, resource_limit_error, surface_for_update,
-    unsupported_wire,
+    Bounds, PreparedCompositeImage, SurfaceData, SurfaceHandle, image_rect_bounds,
+    protocol_value_error, resource_limit_error, surface_for_update, unsupported_wire,
 };
 use crate::ClientError;
 
@@ -1011,12 +1010,9 @@ async fn inspect_prepared<T>(
     inspect: impl FnOnce(SurfaceFormat, u32, u32, &[u32]) -> Result<T, ClientError>,
 ) -> Result<T, ClientError> {
     match prepared {
-        PreparedCompositeImage::Pixels(OwnedCompositePixels {
-            format,
-            width,
-            height,
-            pixels,
-        }) => inspect(*format, *width, *height, pixels),
+        PreparedCompositeImage::Pixels(image) => {
+            inspect(image.format, image.width, image.height, &image.pixels)
+        }
         PreparedCompositeImage::Surface(descriptor) => {
             inspect_surface(surfaces, *descriptor, inspect).await
         }

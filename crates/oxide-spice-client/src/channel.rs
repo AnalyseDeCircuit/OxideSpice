@@ -14,6 +14,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 use zeroize::Zeroizing;
 
+mod reader;
 use crate::ClientError;
 use crate::auth::encrypt_ticket;
 use crate::sasl::{
@@ -22,6 +23,7 @@ use crate::sasl::{
 };
 #[cfg(unix)]
 use crate::unix_stream::ReceivedFileDescriptors;
+use reader::FrameReader;
 
 /// Default maximum for one normal SPICE message body.
 pub(crate) const DEFAULT_MAX_MESSAGE_BODY: usize = 16 * 1024 * 1024;
@@ -165,8 +167,7 @@ pub(crate) struct Channel<S> {
     local_channel_capabilities: CapabilitySet,
     write_buffer: Vec<u8>,
     sasl_codec: Option<SaslCodec>,
-    sasl_decoded: Vec<u8>,
-    sasl_decoded_offset: usize,
+    reader: FrameReader,
     migration_replacements: Option<mpsc::Receiver<MigrationReplacement<S>>>,
     pending_migration_replacement: Option<Box<MigrationReplacement<S>>>,
     migration_cancel: Option<watch::Receiver<bool>>,
@@ -343,35 +344,47 @@ where
         &mut self,
         body: &mut Vec<u8>,
     ) -> Result<DataHeader, ClientError> {
-        let mut header_bytes = [0; 18];
-        let header_len = self.framing.header_len();
-        loop {
-            match self
-                .read_header_transport(&mut header_bytes[..header_len])
-                .await
-            {
-                Ok(()) => break,
-                Err(ClientError::Io(_)) if self.migration_replacements.is_some() => {
-                    let serial_base = self.received_serial();
-                    self.activate_replacement(serial_base).await?;
+        let header = loop {
+            let read = self.reader.read(
+                &mut self.stream,
+                &mut self.sasl_codec,
+                self.framing,
+                self.maximum_message_body,
+                body,
+            );
+            let result = if let Some(rx) = self.migration_replacements.as_mut() {
+                tokio::select! {
+                    result=read=>result,
+                    replacement=rx.recv()=>{
+                        if let Some(replacement)=replacement {
+                            let active=self.active_migration_generation.as_ref().ok_or(ClientError::Internal("missing active migration generation"))?.load(Ordering::Acquire);
+                            if replacement.generation==active {
+                                let immediate=replacement.activate_immediately;
+                                self.pending_migration_replacement=Some(Box::new(replacement));
+                                if immediate {self.activate_migration_target().await?;}
+                            }
+                        } else {
+                            self.migration_replacements=None;
+                            self.pending_migration_replacement=None;
+                            self.migration_cancel=None;
+                            self.active_migration_generation=None;
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                read.await
+            };
+            match result {
+                Ok(header) => break header,
+                Err(ClientError::Io(_))
+                    if self.reader.at_header() && self.migration_replacements.is_some() =>
+                {
+                    self.activate_migration_target().await?
                 }
                 Err(error) => return Err(error),
             }
-        }
-        let header = DataHeader::decode(self.framing, &header_bytes[..header_len])?;
-        let body_len =
-            usize::try_from(header.body_size).map_err(|_| ClientError::MessageTooLarge {
-                declared: header.body_size,
-                maximum: self.maximum_message_body,
-            })?;
-        if body_len > self.maximum_message_body {
-            return Err(ClientError::MessageTooLarge {
-                declared: header.body_size,
-                maximum: self.maximum_message_body,
-            });
-        }
-        body.resize(body_len, 0);
-        self.read_exact_transport(body).await?;
+        };
         self.last_received_serial = match header.serial {
             Some(serial) if serial > self.last_received_serial => serial,
             Some(_) => return Err(protocol_value_error("server message serial regression")),
@@ -384,46 +397,6 @@ where
             .checked_add(self.last_received_serial)
             .ok_or_else(|| protocol_value_error("effective message serial overflow"))?;
         Ok(header)
-    }
-
-    async fn read_header_transport(&mut self, output: &mut [u8]) -> Result<(), ClientError> {
-        loop {
-            let Some(mut replacements) = self.migration_replacements.take() else {
-                return self.read_exact_transport(output).await;
-            };
-            let result = tokio::select! {
-                read = self.read_exact_transport(output) => Some(read),
-                replacement = replacements.recv() => {
-                    let Some(replacement) = replacement else {
-                        self.pending_migration_replacement = None;
-                        self.migration_cancel = None;
-                        self.active_migration_generation = None;
-                        return self.read_exact_transport(output).await;
-                    };
-                    let active_generation = self
-                        .active_migration_generation
-                        .as_ref()
-                        .ok_or(ClientError::Internal("missing active migration generation"))?
-                        .load(Ordering::Acquire);
-                    if replacement.generation == active_generation {
-                        self.pending_migration_replacement = Some(Box::new(replacement));
-                    }
-                    None
-                }
-            };
-            self.migration_replacements = Some(replacements);
-            if let Some(result) = result {
-                return result;
-            }
-            if self
-                .pending_migration_replacement
-                .as_ref()
-                .is_some_and(|replacement| replacement.activate_immediately)
-            {
-                let serial_base = self.received_serial();
-                self.activate_replacement(serial_base).await?;
-            }
-        }
     }
 
     /// Writes one message with a monotonic full-header serial and no sub-messages.
@@ -468,45 +441,6 @@ where
         Ok(())
     }
 
-    async fn read_exact_transport(&mut self, output: &mut [u8]) -> Result<(), ClientError> {
-        if self.sasl_codec.is_none() {
-            self.stream.read_exact(output).await?;
-            return Ok(());
-        }
-        let mut written = 0;
-        while written < output.len() {
-            if self.sasl_decoded_offset < self.sasl_decoded.len() {
-                let available = self.sasl_decoded.len() - self.sasl_decoded_offset;
-                let copied = available.min(output.len() - written);
-                output[written..written + copied].copy_from_slice(
-                    &self.sasl_decoded[self.sasl_decoded_offset..self.sasl_decoded_offset + copied],
-                );
-                written += copied;
-                self.sasl_decoded_offset += copied;
-                if self.sasl_decoded_offset == self.sasl_decoded.len() {
-                    self.sasl_decoded.clear();
-                    self.sasl_decoded_offset = 0;
-                }
-                continue;
-            }
-            let mut token_length_bytes = [0; 4];
-            self.stream.read_exact(&mut token_length_bytes).await?;
-            let token_length = usize::try_from(u32::from_be_bytes(token_length_bytes))
-                .map_err(|_| protocol_value_error("SASL security token length"))?;
-            if token_length == 0 || token_length > SASL_MAX_DATA_BYTES {
-                return Err(protocol_value_error("SASL security token length"));
-            }
-            let mut token = Zeroizing::new(vec![0; token_length]);
-            self.stream.read_exact(&mut token).await?;
-            self.sasl_decoded = self
-                .sasl_codec
-                .as_mut()
-                .ok_or(ClientError::Internal("missing SASL codec"))?
-                .decode(&token)?;
-        }
-        Ok(())
-    }
-
     async fn migrate_to_replacement(&mut self, body: &[u8]) -> Result<(), ClientError> {
         const NEED_FLUSH: u32 = 1 << 0;
         const NEED_DATA_TRANSFER: u32 = 1 << 1;
@@ -520,7 +454,7 @@ where
         let migration_serial = self.received_serial();
         let mut cancel = self
             .migration_cancel
-            .take()
+            .clone()
             .ok_or_else(|| unsupported_protocol_value("uncoordinated channel migration"))?;
         if flags & NEED_FLUSH != 0 {
             self.write_message(common_client::MIGRATE_FLUSH_MARK, &[])
@@ -544,7 +478,6 @@ where
         } else {
             None
         };
-        self.migration_cancel = Some(cancel);
         self.activate_replacement(migration_serial).await?;
         if let Some(migration_data) = migration_data {
             self.write_message(common_client::MIGRATE_DATA, &migration_data)
@@ -559,17 +492,17 @@ where
     }
 
     async fn activate_replacement(&mut self, serial_base: u64) -> Result<(), ClientError> {
-        let mut replacements = self
+        let replacements = self
             .migration_replacements
-            .take()
+            .as_mut()
             .ok_or_else(|| unsupported_protocol_value("uncoordinated channel migration"))?;
-        let mut cancel = self
+        let cancel = self
             .migration_cancel
-            .take()
+            .as_mut()
             .ok_or(ClientError::Internal("missing migration cancellation path"))?;
         let active_generation = self
             .active_migration_generation
-            .take()
+            .as_ref()
             .ok_or(ClientError::Internal("missing active migration generation"))?;
         let mut replacement = loop {
             let mut replacement =
@@ -597,7 +530,11 @@ where
             .migration_activation_count
             .checked_add(1)
             .ok_or_else(|| protocol_value_error("migration activation count overflow"))?;
-        replacement.install_migration_path(replacements, cancel, active_generation);
+        replacement.install_migration_path(
+            self.migration_replacements.take().unwrap(),
+            self.migration_cancel.take().unwrap(),
+            self.active_migration_generation.take().unwrap(),
+        );
         *self = replacement;
         Ok(())
     }
@@ -745,8 +682,7 @@ where
         local_channel_capabilities,
         write_buffer: Vec::new(),
         sasl_codec,
-        sasl_decoded: Vec::new(),
-        sasl_decoded_offset: 0,
+        reader: FrameReader::default(),
         migration_replacements: None,
         pending_migration_replacement: None,
         migration_cancel: None,
@@ -1080,8 +1016,7 @@ mod tests {
             local_channel_capabilities: CapabilitySet::new(),
             write_buffer: Vec::new(),
             sasl_codec: None,
-            sasl_decoded: Vec::new(),
-            sasl_decoded_offset: 0,
+            reader: FrameReader::default(),
             migration_replacements: None,
             pending_migration_replacement: None,
             migration_cancel: None,
@@ -1169,8 +1104,7 @@ mod tests {
             local_channel_capabilities: CapabilitySet::new(),
             write_buffer: Vec::new(),
             sasl_codec: None,
-            sasl_decoded: Vec::new(),
-            sasl_decoded_offset: 0,
+            reader: FrameReader::default(),
             migration_replacements: None,
             pending_migration_replacement: None,
             migration_cancel: None,
@@ -1444,6 +1378,42 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn interrupted_read_keeps_partial_header_body_and_migration_receiver() {
+        let (io, mut peer) = tokio::io::duplex(64);
+        let mut ch = test_channel(io);
+        let (_tx, rx) = mpsc::channel(1);
+        let (_cancel, watch) = watch::channel(false);
+        ch.install_migration_path(rx, watch, Arc::new(AtomicU64::new(1)));
+        let mut body = Vec::new();
+        for fragment in [&[42, 0, 3][..], &[0, 0, 0, 7][..]] {
+            peer.write_all(fragment).await.unwrap();
+            assert!(
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(10),
+                    ch.read_message(&mut body)
+                )
+                .await
+                .is_err()
+            );
+        }
+        peer.write_all(&[8, 9]).await.unwrap();
+        assert_eq!(ch.read_message(&mut body).await.unwrap().message_type, 42);
+        assert_eq!(body, [7, 8, 9]);
+        let (io, _peer) = tokio::io::duplex(64);
+        _tx.send(MigrationReplacement {
+            generation: 1,
+            seamless: false,
+            activate_immediately: false,
+            channel: test_channel(io),
+        })
+        .await
+        .ok()
+        .unwrap();
+        ch.activate_migration_target().await.unwrap();
+        assert_eq!(ch.migration_activation_count(), 1);
+    }
+
     fn test_channel(stream: tokio::io::DuplexStream) -> Channel<tokio::io::DuplexStream> {
         Channel {
             stream,
@@ -1457,8 +1427,7 @@ mod tests {
             local_channel_capabilities: CapabilitySet::new(),
             write_buffer: Vec::new(),
             sasl_codec: None,
-            sasl_decoded: Vec::new(),
-            sasl_decoded_offset: 0,
+            reader: FrameReader::default(),
             migration_replacements: None,
             pending_migration_replacement: None,
             migration_cancel: None,

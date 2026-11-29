@@ -90,8 +90,7 @@ Link 错误对相应通道是终止错误。`NEED_SECURED` 和 `NEED_UNSECURED` 
 经典 Canvas 路径实现 302 至 313 消息。共享 renderer 处理内联矩形 clip、定位 QMask
 位图、纯色与重复 pattern brush、nearest 或 interpolate 缩放、二元 ROP descriptor 以及
 任意 ROP3 真值表。Stroke 对有界 fixed28.4 path 实现 cosmetic line、dash、close 和
-Bezier；Text 对有界 A1/A4/A8 光栅 glyph 进行绘制。客户端发布零字节 pixmap cache，
-因此 cache-reference image type 不属于协商后的消息流；palette 与 GLZ cache 仍分别有界。
+Bezier；Text 对有界 A1/A4/A8 光栅 glyph 进行绘制。每个 Display 通道独立缓存最多 4 Mi 像素。图像、笔刷和掩码可按编号复用已解码的像素；单项失效删除对应编号，全量失效等待指定通道进度后清空。调色板缓存和 GLZ 字典仍然独立。
 
 | 格式 | 协商语义 | 策略 |
 | --- | --- | --- |

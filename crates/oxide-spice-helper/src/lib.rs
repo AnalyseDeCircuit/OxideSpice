@@ -2,6 +2,8 @@
 
 mod build_info;
 mod event_writer;
+#[cfg(feature = "tls-ring")]
+mod migration;
 mod runtime;
 #[cfg(feature = "smartcard")]
 mod smartcard;

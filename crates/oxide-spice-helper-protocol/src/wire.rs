@@ -50,8 +50,25 @@ impl Drop for HelperSecret {
     rename_all_fields = "camelCase"
 )]
 pub enum HelperEndpoint {
-    Tcp { host: String, port: u16 },
-    Unix { path: PathBuf },
+    ChannelPorts {
+        host: String,
+        port: u16,
+        tls_port: u16,
+        secure_channels: Vec<HelperSecureChannel>,
+    },
+    HttpConnect {
+        proxy_host: String,
+        proxy_port: u16,
+        target: HelperSecret,
+        tls_port: u16,
+    },
+    Tcp {
+        host: String,
+        port: u16,
+    },
+    Unix {
+        path: PathBuf,
+    },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -61,6 +78,10 @@ pub enum HelperEndpoint {
     rename_all_fields = "camelCase"
 )]
 pub enum HelperTransportSecurity {
+    TlsSubject {
+        host_subject: String,
+        root_certificates_der: Vec<Vec<u8>>,
+    },
     Plain,
     Tls {
         server_name: String,
@@ -96,6 +117,48 @@ fn default_sasl_service() -> String {
     "spice".to_owned()
 }
 
+/// SPICE channel names used by the mixed TCP/TLS endpoint.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum HelperSecureChannel {
+    Main,
+    Display,
+    Inputs,
+    Cursor,
+    Playback,
+    Record,
+    Tunnel,
+    Smartcard,
+    Usbredir,
+    Port,
+    Webdav,
+}
+impl From<HelperSecureChannel> for oxide_spice_protocol::ChannelType {
+    fn from(value: HelperSecureChannel) -> Self {
+        match value {
+            HelperSecureChannel::Main => Self::Main,
+            HelperSecureChannel::Display => Self::Display,
+            HelperSecureChannel::Inputs => Self::Inputs,
+            HelperSecureChannel::Cursor => Self::Cursor,
+            HelperSecureChannel::Playback => Self::Playback,
+            HelperSecureChannel::Record => Self::Record,
+            HelperSecureChannel::Tunnel => Self::Tunnel,
+            HelperSecureChannel::Smartcard => Self::Smartcard,
+            HelperSecureChannel::Usbredir => Self::UsbRedirection,
+            HelperSecureChannel::Port => Self::Port,
+            HelperSecureChannel::Webdav => Self::WebDav,
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HelperMigrationTarget {
+    pub endpoint: HelperEndpoint,
+    pub transport_security: HelperTransportSecurity,
+    pub ticket: HelperSecret,
+}
+
 /// Optional channel families the host will consume on this connection.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -116,6 +179,8 @@ pub struct HelperConnectOptions {
     pub sasl: Option<HelperSasl>,
     #[serde(default)]
     pub subscriptions: HelperChannelSubscriptions,
+    #[serde(default)]
+    pub request_migration_tickets: bool,
 }
 
 fn plain_transport_security() -> HelperTransportSecurity {
@@ -263,6 +328,10 @@ pub struct HelperMonitor {
     rename_all_fields = "camelCase"
 )]
 pub enum HelperRequest {
+    MigrationTicket {
+        request_id: u64,
+        target: Option<HelperMigrationTarget>,
+    },
     Hello {
         hello: HelperHello,
     },
@@ -368,6 +437,10 @@ pub enum HelperRequest {
 impl fmt::Debug for HelperRequest {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::MigrationTicket { request_id, .. } => formatter
+                .debug_struct("MigrationTicket")
+                .field("request_id", request_id)
+                .finish_non_exhaustive(),
             Self::Hello { hello } => formatter.debug_tuple("Hello").field(hello).finish(),
             Self::Connect { options } => formatter
                 .debug_struct("Connect")
@@ -606,6 +679,13 @@ pub struct HelperGraphicsDevice {
     rename_all_fields = "camelCase"
 )]
 pub enum HelperEvent {
+    MigrationTicketRequired {
+        request_id: u64,
+        host: String,
+        port: u16,
+        tls_port: u16,
+        host_subject: Option<String>,
+    },
     HelloAck {
         acknowledgement: HelperHelloAck,
     },
@@ -1388,6 +1468,7 @@ mod tests {
                     port: 5900,
                 },
                 ticket: HelperSecret::new("ticket-secret"),
+                request_migration_tickets: false,
                 subscriptions: Default::default(),
                 transport_security: HelperTransportSecurity::Plain,
                 sasl: Some(HelperSasl::Password {

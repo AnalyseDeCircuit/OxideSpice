@@ -188,7 +188,7 @@ impl MigrationManager {
             .fetch_add(1, Ordering::AcqRel)
             .checked_add(1)
             .ok_or_else(|| resource_limit_error("migration generation"))?;
-        let target_options = self.target_options(destination)?;
+        let target_options = self.target_options(destination, generation).await?;
         let result = self
             .connect_target_channels(
                 &target_options,
@@ -217,7 +217,7 @@ impl MigrationManager {
             .fetch_add(1, Ordering::AcqRel)
             .checked_add(1)
             .ok_or_else(|| resource_limit_error("migration generation"))?;
-        let target_options = self.target_options(destination)?;
+        let target_options = self.target_options(destination, generation).await?;
         let result = self.connect_switch_host(&target_options, generation).await;
         if result.is_err() {
             self.active_generation.fetch_add(1, Ordering::AcqRel);
@@ -296,10 +296,48 @@ impl MigrationManager {
         })
     }
 
-    fn target_options(
+    async fn target_options(
         &self,
         destination: &oxide_spice_protocol::MigrationDestination,
+        generation: u64,
     ) -> Result<ConnectOptions, ClientError> {
+        if matches!(
+            self.options.endpoint,
+            ConnectionEndpoint::HttpConnect { .. }
+        ) {
+            #[cfg(feature = "tls-ring")]
+            {
+                let provider = self.options.proxy_migration_tickets.as_ref().ok_or(
+                    ClientError::Configuration("proxy migration requires a ticket provider"),
+                )?;
+                let (reply, receiver) = tokio::sync::oneshot::channel();
+                provider.request(generation, destination, reply)?;
+                let route = timeout(std::time::Duration::from_secs(30), receiver)
+                    .await
+                    .map_err(|_| handshake_timeout_error("migration ticket request timed out"))?
+                    .map_err(|_| ClientError::Configuration("migration ticket request declined"))?;
+                let mut options = self.options.clone();
+                options.endpoint = ConnectionEndpoint::HttpConnect {
+                    proxy_host: route.proxy_host,
+                    proxy_port: route.proxy_port,
+                    target: route.routing_ticket,
+                    tls_port: route.tls_port,
+                };
+                options.ticket = route.ticket;
+                options.sasl = None;
+                options.transport_security = TransportSecurity::Tls {
+                    server_name: route.tls.server_name,
+                    client_config: route.tls.client_config,
+                };
+                validate_options(&options)?;
+                return Ok(options);
+            }
+            #[cfg(not(feature = "tls-ring"))]
+            {
+                let _ = generation;
+                return Err(ClientError::Configuration("proxy migration requires TLS"));
+            }
+        }
         let mut options = self.options.clone();
         let port = match &mut options.transport_security {
             TransportSecurity::Plain => destination.port,
@@ -333,10 +371,21 @@ impl MigrationManager {
                 "migration target does not provide the required transport port",
             ));
         }
-        options.endpoint = ConnectionEndpoint::Tcp {
-            host: destination.host.clone(),
-            port,
+        options.endpoint = match options.endpoint {
+            ConnectionEndpoint::ChannelPorts {
+                secure_channels, ..
+            } => ConnectionEndpoint::ChannelPorts {
+                host: destination.host.clone(),
+                port: destination.port,
+                tls_port: destination.secure_port,
+                secure_channels,
+            },
+            _ => ConnectionEndpoint::Tcp {
+                host: destination.host.clone(),
+                port,
+            },
         };
+        validate_options(&options)?;
         if let Some(sasl) = options.sasl.as_mut() {
             sasl.hostname = destination.host.clone();
         }
@@ -407,7 +456,7 @@ impl MigrationManager {
         connection_id: u32,
         spec: &MigrationChannelSpec,
     ) -> Result<Channel<BoxedStream>, ClientError> {
-        let transport = connect_transport(options).await?;
+        let transport = connect_transport(options, spec.identity.channel_type).await?;
         let mut channel = timeout(
             options.handshake_timeout,
             link_connected_transport(
@@ -420,7 +469,7 @@ impl MigrationManager {
                     channel_capabilities: spec.channel_capabilities.clone(),
                     password: options.ticket.expose(),
                     maximum_message_body: options.maximum_message_body,
-                    sasl: sasl_parameters(options),
+                    sasl: sasl_parameters(options, spec.identity.channel_type),
                 },
             ),
         )
@@ -429,7 +478,7 @@ impl MigrationManager {
         match &spec.initialization {
             MigrationChannelInitialization::None => {}
             MigrationChannelInitialization::Display => {
-                initialize_display_channel(&mut channel).await?;
+                initialize_display_channel(&mut channel, spec.identity.channel_id).await?;
             }
             MigrationChannelInitialization::Record(clock) => {
                 initialize_record_channel(&mut channel, clock).await?;
@@ -527,6 +576,19 @@ impl fmt::Debug for TicketSecret {
 /// Network address used for every independently linked SPICE channel.
 #[derive(Debug, Clone)]
 pub enum ConnectionEndpoint {
+    /// Listed channel families use the TLS port; all others use the plain port.
+    ChannelPorts {
+        host: String,
+        port: u16,
+        tls_port: u16,
+        secure_channels: HashSet<ChannelType>,
+    },
+    HttpConnect {
+        proxy_host: String,
+        proxy_port: u16,
+        target: TicketSecret,
+        tls_port: u16,
+    },
     Tcp {
         host: String,
         port: u16,
@@ -548,6 +610,8 @@ pub struct ConnectOptions {
     pub transport_security: TransportSecurity,
     #[cfg(feature = "tls-ring")]
     pub migration_tls_policy: Option<Arc<dyn MigrationTlsPolicy>>,
+    #[cfg(feature = "tls-ring")]
+    pub proxy_migration_tickets: Option<Arc<dyn ProxyMigrationTickets>>,
     pub sasl: Option<SaslOptions>,
     pub connect_timeout: Duration,
     pub handshake_timeout: Duration,
@@ -565,15 +629,24 @@ pub struct ConnectOptions {
 impl ConnectOptions {
     /// Creates conservative options for a plain TCP SPICE endpoint.
     pub fn new(host: impl Into<String>, port: u16, ticket: TicketSecret) -> Self {
-        Self {
-            endpoint: ConnectionEndpoint::Tcp {
+        Self::for_endpoint(
+            ConnectionEndpoint::Tcp {
                 host: host.into(),
                 port,
             },
             ticket,
+        )
+    }
+
+    pub fn for_endpoint(endpoint: ConnectionEndpoint, ticket: TicketSecret) -> Self {
+        Self {
+            endpoint,
+            ticket,
             transport_security: TransportSecurity::Plain,
             #[cfg(feature = "tls-ring")]
             migration_tls_policy: None,
+            #[cfg(feature = "tls-ring")]
+            proxy_migration_tickets: None,
             sasl: None,
             connect_timeout: Duration::from_secs(10),
             handshake_timeout: Duration::from_secs(10),
@@ -592,9 +665,7 @@ impl ConnectOptions {
     /// Creates conservative options for a plain Unix-domain SPICE endpoint.
     #[cfg(unix)]
     pub fn new_unix(path: impl Into<PathBuf>, ticket: TicketSecret) -> Self {
-        let mut options = Self::new("localhost", 1, ticket);
-        options.endpoint = ConnectionEndpoint::Unix { path: path.into() };
-        options
+        Self::for_endpoint(ConnectionEndpoint::Unix { path: path.into() }, ticket)
     }
 }
 
@@ -628,6 +699,29 @@ impl Default for ChannelSubscriptions {
 pub struct MigrationTlsConfiguration {
     pub server_name: String,
     pub client_config: Arc<tokio_rustls::rustls::ClientConfig>,
+}
+
+/// Credentials and verified TLS identity for the caller-authorized destination, used for every target channel.
+#[cfg(feature = "tls-ring")]
+pub struct ProxyMigrationTarget {
+    pub proxy_host: String,
+    pub proxy_port: u16,
+    pub routing_ticket: TicketSecret,
+    pub tls_port: u16,
+    pub ticket: TicketSecret,
+    pub tls: MigrationTlsConfiguration,
+}
+
+/// Dispatch without blocking. Send the new target once; dropping the reply declines migration.
+/// The destination is a server hint, not authorization to send credentials to that host.
+#[cfg(feature = "tls-ring")]
+pub trait ProxyMigrationTickets: fmt::Debug + Send + Sync {
+    fn request(
+        &self,
+        request_id: u64,
+        destination: &oxide_spice_protocol::MigrationDestination,
+        reply: tokio::sync::oneshot::Sender<ProxyMigrationTarget>,
+    ) -> Result<(), ClientError>;
 }
 
 /// Resolves source-provided migration identity without weakening the caller's trust policy.
@@ -733,7 +827,7 @@ impl Session {
         }
         let common_capabilities = CapabilitySet::from_bits(common_capability_bits)?;
 
-        let main_transport = connect_transport(&options).await?;
+        let main_transport = connect_transport(&options, ChannelType::Main).await?;
         let main_channel = timeout(
             options.handshake_timeout,
             link_connected_transport(
@@ -751,7 +845,7 @@ impl Session {
                     ])?,
                     password: options.ticket.expose(),
                     maximum_message_body: options.maximum_message_body,
-                    sasl: sasl_parameters(&options),
+                    sasl: sasl_parameters(&options, ChannelType::Main),
                 },
             ),
         )
@@ -1371,14 +1465,60 @@ struct ConnectedTransport {
     received_file_descriptors: Option<ReceivedFileDescriptors>,
 }
 
+fn channel_security(options: &ConnectOptions, channel: ChannelType) -> &TransportSecurity {
+    if let ConnectionEndpoint::ChannelPorts {
+        secure_channels, ..
+    } = &options.endpoint
+        && !secure_channels.contains(&channel)
+    {
+        &TransportSecurity::Plain
+    } else {
+        &options.transport_security
+    }
+}
+
 /// Connects one transport within the attempt's explicit deadline.
-async fn connect_transport(options: &ConnectOptions) -> Result<ConnectedTransport, ClientError> {
+async fn connect_transport(
+    options: &ConnectOptions,
+    channel: ChannelType,
+) -> Result<ConnectedTransport, ClientError> {
     match &options.endpoint {
-        ConnectionEndpoint::Tcp { host, port } => {
-            let stream = timeout(
-                options.connect_timeout,
-                TcpStream::connect((host.as_str(), *port)),
-            )
+        endpoint @ (ConnectionEndpoint::Tcp { .. }
+        | ConnectionEndpoint::HttpConnect { .. }
+        | ConnectionEndpoint::ChannelPorts { .. }) => {
+            let stream = timeout(options.connect_timeout, async {
+                match endpoint {
+                    ConnectionEndpoint::ChannelPorts {
+                        host,
+                        port,
+                        tls_port,
+                        secure_channels,
+                    } => {
+                        let port = if secure_channels.contains(&channel) {
+                            *tls_port
+                        } else {
+                            *port
+                        };
+                        TcpStream::connect((host.as_str(), port)).await
+                    }
+                    ConnectionEndpoint::Tcp { host, port } => {
+                        TcpStream::connect((host.as_str(), *port)).await
+                    }
+                    ConnectionEndpoint::HttpConnect {
+                        proxy_host,
+                        proxy_port,
+                        target,
+                        tls_port,
+                    } => {
+                        let mut stream =
+                            TcpStream::connect((proxy_host.as_str(), *proxy_port)).await?;
+                        crate::proxy::connect(&mut stream, target.expose(), *tls_port).await?;
+                        Ok(stream)
+                    }
+                    #[cfg(unix)]
+                    ConnectionEndpoint::Unix { .. } => unreachable!(),
+                }
+            })
             .await
             .map_err(|_| {
                 std::io::Error::new(
@@ -1386,7 +1526,7 @@ async fn connect_transport(options: &ConnectOptions) -> Result<ConnectedTranspor
                     "SPICE TCP connection timed out",
                 )
             })??;
-            match &options.transport_security {
+            match channel_security(options, channel) {
                 TransportSecurity::Plain => Ok(ConnectedTransport {
                     stream: Box::pin(stream),
                     #[cfg(unix)]
@@ -1469,7 +1609,7 @@ async fn link_child_channel(
     common_capabilities: CapabilitySet,
     channel_capabilities: CapabilitySet,
 ) -> Result<Channel<BoxedStream>, ClientError> {
-    let transport = connect_transport(options).await?;
+    let transport = connect_transport(options, channel_id.channel_type).await?;
     link_connected_transport(
         transport,
         LinkParameters {
@@ -1480,18 +1620,21 @@ async fn link_child_channel(
             channel_capabilities,
             password: options.ticket.expose(),
             maximum_message_body: options.maximum_message_body,
-            sasl: sasl_parameters(options),
+            sasl: sasl_parameters(options, channel_id.channel_type),
         },
     )
     .await
 }
 
-fn sasl_parameters(options: &ConnectOptions) -> Option<SaslParameters<'_>> {
+fn sasl_parameters(options: &ConnectOptions, channel: ChannelType) -> Option<SaslParameters<'_>> {
     options.sasl.as_ref().map(|sasl| SaslParameters {
         options: sasl,
         require_security_layer: matches!(
-            (&options.endpoint, &options.transport_security),
-            (ConnectionEndpoint::Tcp { .. }, TransportSecurity::Plain)
+            options.endpoint,
+            ConnectionEndpoint::Tcp { .. } | ConnectionEndpoint::ChannelPorts { .. }
+        ) && matches!(
+            channel_security(options, channel),
+            TransportSecurity::Plain
         ),
     })
 }
@@ -1676,6 +1819,40 @@ fn first_channel(channels: &ChannelsList, channel_type: ChannelType) -> Option<C
 /// Validates values whose failure is independent of network state.
 fn validate_options(options: &ConnectOptions) -> Result<(), ClientError> {
     match &options.endpoint {
+        ConnectionEndpoint::ChannelPorts {
+            host,
+            port,
+            tls_port,
+            secure_channels,
+        } => {
+            if host.is_empty()
+                || *port == 0
+                || *tls_port == 0
+                || secure_channels.is_empty()
+                || matches!(options.transport_security, TransportSecurity::Plain)
+            {
+                return Err(ClientError::Configuration(
+                    "channel TLS policy requires a host, both ports, TLS verification and at least one secure channel",
+                ));
+            }
+        }
+        ConnectionEndpoint::HttpConnect {
+            proxy_host,
+            proxy_port,
+            target,
+            tls_port,
+        } => {
+            if proxy_host.is_empty()
+                || *proxy_port == 0
+                || *tls_port == 0
+                || !crate::proxy::valid_target(target.expose())
+                || matches!(options.transport_security, TransportSecurity::Plain)
+            {
+                return Err(ClientError::Configuration(
+                    "invalid HTTP CONNECT endpoint or missing TLS policy",
+                ));
+            }
+        }
         ConnectionEndpoint::Tcp { host, port } => {
             if host.is_empty() {
                 return Err(ClientError::Configuration("host must not be empty"));
@@ -2247,11 +2424,30 @@ where
     let credit_returns = agent.credit_returns().clone();
     let mut migration_activation_baseline = None;
     let mut observed_migration_activation = channel.migration_activation_count();
+    type Preparation = std::pin::Pin<
+        Box<dyn std::future::Future<Output = (u64, Result<(u64, bool), ClientError>)> + Send>,
+    >;
+    let mut preparing: Option<Preparation> = None;
     let mut awaiting_nonseamless_main_init = false;
     agent.initialize(&mut channel).await?;
     loop {
         agent.prepare_internal(&mut monitor_layout)?;
         tokio::select! {
+            (baseline,result)=async{preparing.as_mut().unwrap().await},if preparing.is_some()=>{
+                preparing=None;
+                let response=match result{
+                    Ok((_,seamless))=>{
+                        migration_activation_baseline=Some(baseline);
+                        if seamless{main_client::MIGRATE_CONNECTED_SEAMLESS}else{main_client::MIGRATE_CONNECTED}
+                    }
+                    Err(_)=>{
+                        migration_manager.cancel();
+                        migration_activation_baseline=None;
+                        main_client::MIGRATE_CONNECT_ERROR
+                    }
+                };
+                channel.write_message(response,&[]).await?;
+            }
             changed = cancel.changed() => {
                 if changed.is_err() || *cancel.borrow() {
                     // A peer that closed first has already achieved the same transport cleanup.
@@ -2313,41 +2509,20 @@ where
                             message.header.message_type == main_server::MIGRATE_BEGIN_SEAMLESS;
                         let migration = MigrationBegin::decode(message.body, seamless_requested)?;
                         let source_version = migration.source_version.unwrap_or(0);
-                        let activation_baseline = channel.migration_activation_count();
-                        match migration_manager
-                            .prepare(
-                                &migration.destination,
-                                seamless_requested,
-                                source_version,
-                            )
-                            .await
-                        {
-                            Ok((_, seamless)) => {
-                                migration_activation_baseline = Some(activation_baseline);
-                                channel
-                                    .write_message(
-                                        if seamless {
-                                            main_client::MIGRATE_CONNECTED_SEAMLESS
-                                        } else {
-                                            main_client::MIGRATE_CONNECTED
-                                        },
-                                        &[],
-                                    )
-                                    .await?;
-                            }
-                            Err(_) => {
-                                migration_manager.cancel();
-                                migration_activation_baseline = None;
-                                channel
-                                    .write_message(main_client::MIGRATE_CONNECT_ERROR, &[])
-                                    .await?;
-                            }
-                        }
+                        // Preconnection may be waiting for the caller. Keep serving source PING,
+                        // Agent and MIGRATE_CANCEL until the target channels are linked.
+                        if preparing.is_some(){migration_manager.cancel();}
+                        let manager=migration_manager.clone();
+                        let baseline=channel.migration_activation_count();
+                        preparing=Some(Box::pin(async move {
+                            (baseline,manager.prepare(&migration.destination,seamless_requested,source_version).await)
+                        }));
                     }
                     main_server::MIGRATE_CANCEL => {
                         if !message.body.is_empty() {
                             return Err(protocol_value_error("Main migration cancel body"));
                         }
+                        preparing=None;
                         migration_manager.cancel();
                         migration_activation_baseline = None;
                     }
@@ -2393,7 +2568,11 @@ where
                             oxide_spice_protocol::MigrationDestination::decode_switch_host(
                                 message.body,
                             )?;
-                        let bootstrap = migration_manager.switch_host(&destination).await?;
+                        if preparing.take().is_some(){migration_manager.cancel();}
+                        let bootstrap=tokio::select!{
+                            result=migration_manager.switch_host(&destination)=>result?,
+                            _=cancel.changed()=>return Ok(()),
+                        };
                         channel.activate_migration_target().await?;
                         observed_migration_activation = channel.migration_activation_count();
                         migration_activation_baseline = None;
@@ -2451,6 +2630,10 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "tls-ring")]
+    mod proxmox;
+    #[cfg(feature = "tls-ring")]
+    mod routes;
     use super::*;
     use jpeg_encoder::{ColorType, Encoder};
     use oxide_spice_protocol::{
@@ -3912,7 +4095,10 @@ mod tests {
         drop(session);
     }
 
-    async fn write_test_main_init(stream: &mut TcpStream, session_id: u32) {
+    async fn write_test_main_init(
+        stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+        session_id: u32,
+    ) {
         let mut main_init = Vec::with_capacity(32);
         for field in [session_id, 1, 3, 2, 0, 0, 0, 0] {
             main_init.extend_from_slice(&field.to_le_bytes());
@@ -3920,7 +4106,9 @@ mod tests {
         write_mini_message(stream, main_server::INIT, &main_init).await;
     }
 
-    async fn write_single_display_list(stream: &mut TcpStream) {
+    async fn write_single_display_list(
+        stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+    ) {
         let mut channels = 1_u32.to_le_bytes().to_vec();
         channels.extend_from_slice(&[ChannelType::Display as u8, 0]);
         write_mini_message(stream, main_server::CHANNELS_LIST, &channels).await;
@@ -3928,11 +4116,30 @@ mod tests {
 
     /// Completes the test peer's Link exchange and decrypts the Ticket.
     async fn accept_link(
-        stream: &mut TcpStream,
+        stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
         private_key: &RsaPrivateKey,
         expected_connection_id: u32,
         expected_channel_type: ChannelType,
         expected_channel_id: u8,
+    ) {
+        accept_link_ticket(
+            stream,
+            private_key,
+            expected_connection_id,
+            expected_channel_type,
+            expected_channel_id,
+            b"test-ticket\0",
+        )
+        .await;
+    }
+
+    async fn accept_link_ticket(
+        stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+        private_key: &RsaPrivateKey,
+        expected_connection_id: u32,
+        expected_channel_type: ChannelType,
+        expected_channel_id: u8,
+        expected_ticket: &[u8],
     ) {
         let mut header = [0; LINK_HEADER_SIZE];
         stream.read_exact(&mut header).await.expect("link header");
@@ -4048,7 +4255,7 @@ mod tests {
         let clear_ticket = private_key
             .decrypt(Oaep::new::<Sha1>(), &encrypted_ticket)
             .expect("Ticket decrypts");
-        assert_eq!(&clear_ticket, b"test-ticket\0");
+        assert_eq!(&clear_ticket, expected_ticket);
         stream
             .write_all(&(LinkError::Ok as u32).to_le_bytes())
             .await
@@ -4056,7 +4263,11 @@ mod tests {
     }
 
     /// Writes one mini-header message for the negotiated test channel.
-    async fn write_mini_message(stream: &mut TcpStream, message_type: u16, body: &[u8]) {
+    async fn write_mini_message(
+        stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+        message_type: u16,
+        body: &[u8],
+    ) {
         stream
             .write_all(&message_type.to_le_bytes())
             .await
@@ -4104,7 +4315,9 @@ mod tests {
     }
 
     /// Reads one client mini-header message and its bounded test body.
-    async fn read_mini_message(stream: &mut TcpStream) -> (u16, Vec<u8>) {
+    async fn read_mini_message(
+        stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+    ) -> (u16, Vec<u8>) {
         let mut header = [0; 6];
         timeout(TEST_MESSAGE_TIMEOUT, stream.read_exact(&mut header))
             .await

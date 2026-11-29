@@ -139,6 +139,7 @@ impl MigrationTlsPolicy for HostnameMigrationTlsPolicy {
 pub(crate) async fn run_helper(
     mut requests: mpsc::Receiver<HelperRequest>,
     events: EventSender,
+    #[cfg(feature = "tls-ring")] migration: Arc<crate::migration::TicketBroker>,
 ) -> Result<(), HelperRuntimeError> {
     let Some(first_request) = requests.recv().await else {
         return Ok(());
@@ -160,6 +161,8 @@ pub(crate) async fn run_helper(
         status: HelperStatus::Connecting,
         message: None,
     })?;
+    #[cfg(feature = "tls-ring")]
+    let request_tickets = options.request_migration_tickets;
     let connect_options = match build_connect_options(options) {
         Ok(options) => options,
         Err(error) => {
@@ -170,6 +173,14 @@ pub(crate) async fn run_helper(
             })?;
             return Ok(());
         }
+    };
+    #[cfg(feature = "tls-ring")]
+    let connect_options = {
+        let mut options = connect_options;
+        if request_tickets {
+            options.proxy_migration_tickets = Some(migration);
+        }
+        options
     };
     let session = match Session::connect(connect_options).await {
         Ok(session) => session,
@@ -398,7 +409,7 @@ async fn shutdown_session(
     }
 }
 
-fn build_connect_options(
+pub(crate) fn build_connect_options(
     options: HelperConnectOptions,
 ) -> Result<ConnectOptions, HelperRuntimeError> {
     let HelperConnectOptions {
@@ -407,7 +418,13 @@ fn build_connect_options(
         transport_security,
         sasl,
         subscriptions,
+        request_migration_tickets,
     } = options;
+    if request_migration_tickets && !matches!(&endpoint, HelperEndpoint::HttpConnect { .. }) {
+        return Err(HelperRuntimeError::Configuration(
+            "migration tickets require an HTTP CONNECT endpoint".into(),
+        ));
+    }
     if subscriptions.usbredir && !cfg!(feature = "usbredir") {
         return Err(HelperRuntimeError::Configuration(
             "USB redirection support is not compiled".to_owned(),
@@ -418,21 +435,42 @@ fn build_connect_options(
             "Smartcard support is not compiled".to_owned(),
         ));
     }
-    let mut connect_options = match endpoint {
-        HelperEndpoint::Tcp { host, port } => {
-            ConnectOptions::new(host, port, TicketSecret::new(ticket.into_inner()))
-        }
+    use oxide_spice_client::ConnectionEndpoint;
+    let endpoint = match endpoint {
+        HelperEndpoint::ChannelPorts {
+            host,
+            port,
+            tls_port,
+            secure_channels,
+        } => ConnectionEndpoint::ChannelPorts {
+            host,
+            port,
+            tls_port,
+            secure_channels: secure_channels.into_iter().map(Into::into).collect(),
+        },
+        HelperEndpoint::HttpConnect {
+            proxy_host,
+            proxy_port,
+            target,
+            tls_port,
+        } => ConnectionEndpoint::HttpConnect {
+            proxy_host,
+            proxy_port,
+            target: TicketSecret::new(target.into_inner()),
+            tls_port,
+        },
+        HelperEndpoint::Tcp { host, port } => ConnectionEndpoint::Tcp { host, port },
         #[cfg(unix)]
-        HelperEndpoint::Unix { path } => {
-            ConnectOptions::new_unix(path, TicketSecret::new(ticket.into_inner()))
-        }
+        HelperEndpoint::Unix { path } => ConnectionEndpoint::Unix { path },
         #[cfg(not(unix))]
         HelperEndpoint::Unix { .. } => {
             return Err(HelperRuntimeError::Configuration(
-                "Unix endpoints are unavailable on this helper target".to_owned(),
+                "Unix endpoints are unavailable on this helper target".into(),
             ));
         }
     };
+    let mut connect_options =
+        ConnectOptions::for_endpoint(endpoint, TicketSecret::new(ticket.into_inner()));
     connect_options.enable_gl_scanout = false;
     connect_options.subscriptions = ChannelSubscriptions {
         playback: subscriptions.playback,
@@ -442,55 +480,60 @@ fn build_connect_options(
     };
     connect_options.transport_security = match transport_security {
         HelperTransportSecurity::Plain => TransportSecurity::Plain,
+        #[cfg(feature = "tls-ring")]
+        HelperTransportSecurity::TlsSubject {
+            host_subject,
+            root_certificates_der,
+        } => TransportSecurity::tls_with_subject(tls_roots(root_certificates_der)?, &host_subject)
+            .map_err(|error| HelperRuntimeError::Configuration(error.to_string()))?,
+        #[cfg(feature = "tls-ring")]
         HelperTransportSecurity::Tls {
             server_name,
             root_certificates_der,
         } => {
-            #[cfg(not(feature = "tls-ring"))]
-            {
-                let _ = (server_name, root_certificates_der);
-                return Err(HelperRuntimeError::Configuration(
-                    "TLS is disabled in this helper build".to_owned(),
-                ));
+            let config = Arc::new(
+                ClientConfig::builder()
+                    .with_root_certificates(tls_roots(root_certificates_der)?)
+                    .with_no_client_auth(),
+            );
+            connect_options.migration_tls_policy = Some(Arc::new(HostnameMigrationTlsPolicy {
+                client_config: config.clone(),
+            }));
+            TransportSecurity::Tls {
+                server_name,
+                client_config: config,
             }
-            #[cfg(feature = "tls-ring")]
-            {
-                if root_certificates_der.is_empty()
-                    || root_certificates_der.len() > MAX_TLS_ROOT_CERTIFICATES
-                {
-                    return Err(HelperRuntimeError::Configuration(
-                        "TLS requires a bounded non-empty root certificate list".to_owned(),
-                    ));
-                }
-                let mut roots = RootCertStore::empty();
-                for certificate in root_certificates_der {
-                    if certificate.is_empty() || certificate.len() > MAX_TLS_ROOT_CERTIFICATE_BYTES
-                    {
-                        return Err(HelperRuntimeError::Configuration(
-                            "TLS root certificate exceeds its size bound".to_owned(),
-                        ));
-                    }
-                    roots.add(CertificateDer::from(certificate)).map_err(|_| {
-                        HelperRuntimeError::Configuration("invalid TLS root certificate".to_owned())
-                    })?;
-                }
-                let client_config = Arc::new(
-                    ClientConfig::builder()
-                        .with_root_certificates(roots)
-                        .with_no_client_auth(),
-                );
-                connect_options.migration_tls_policy = Some(Arc::new(HostnameMigrationTlsPolicy {
-                    client_config: client_config.clone(),
-                }));
-                TransportSecurity::Tls {
-                    server_name,
-                    client_config,
-                }
-            }
+        }
+        #[cfg(not(feature = "tls-ring"))]
+        _ => {
+            return Err(HelperRuntimeError::Configuration(
+                "TLS is disabled in this helper build".into(),
+            ));
         }
     };
     connect_options.sasl = sasl.map(build_sasl_options);
     Ok(connect_options)
+}
+
+#[cfg(feature = "tls-ring")]
+fn tls_roots(certificates: Vec<Vec<u8>>) -> Result<RootCertStore, HelperRuntimeError> {
+    if certificates.is_empty() || certificates.len() > MAX_TLS_ROOT_CERTIFICATES {
+        return Err(HelperRuntimeError::Configuration(
+            "TLS requires a bounded non-empty root certificate list".into(),
+        ));
+    }
+    let mut roots = RootCertStore::empty();
+    for certificate in certificates {
+        if certificate.is_empty() || certificate.len() > MAX_TLS_ROOT_CERTIFICATE_BYTES {
+            return Err(HelperRuntimeError::Configuration(
+                "TLS root certificate exceeds its size bound".into(),
+            ));
+        }
+        roots.add(CertificateDer::from(certificate)).map_err(|_| {
+            HelperRuntimeError::Configuration("invalid TLS root certificate".into())
+        })?;
+    }
+    Ok(roots)
 }
 
 fn build_sasl_options(sasl: HelperSasl) -> SaslOptions {
@@ -931,6 +974,7 @@ async fn handle_request(
             Err("Hello is only valid as the first IPC request".to_owned())
         }
         HelperRequest::Connect { .. } => Err("the helper already owns a SPICE session".to_owned()),
+        HelperRequest::MigrationTicket { .. } => Err("no pending proxy migration request".into()),
         HelperRequest::Close => return Ok(true),
         HelperRequest::PointerPosition {
             x,

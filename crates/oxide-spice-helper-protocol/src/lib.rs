@@ -1,6 +1,8 @@
 //! Versioned, bounded IPC shared by the OxideSpice helper and its host process.
 
 mod handshake;
+mod proxmox;
+pub use proxmox::ProxmoxConfigError;
 mod wire;
 
 pub use handshake::{

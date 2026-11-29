@@ -24,9 +24,23 @@ JSON 上限为 1 MiB。较大的帧、光标、剪贴板和 PCM 数据使用 JSO
 解码器会拒绝算术溢出、超限值、截断负载以及元数据与负载长度不一致的消息。
 
 密码和 Ticket 不会出现在 Rust 调试输出中，所持有的内存在释放时会清零。TLS 接收由
-调用方提供的 DER 信任锚和必填服务器名称。SASL 支持 GSSAPI 或密码凭据。GSSAPI 在
+调用方提供的 DER 信任锚，并按服务器名或完整的证书主体校验。SASL 支持 GSSAPI 或密码凭据。GSSAPI 在
 Linux 使用 MIT/Heimdal，在 macOS 使用系统 GSS framework，在 Windows 使用原生 SSPI
 Kerberos。
+
+## 从 Proxmox 打开连接
+
+将刚下载的 `.vv` 内容交给 `HelperConnectOptions::from_proxmox_vv`。文件里有代理路由票据和虚拟机密码，用完应释放，不要写日志。完成 Hello 后，把返回值作为 Connect 的 options 发给 helper。每个 SPICE 通道都经过代理，并在指定的 TLS 端口校验 CA 和完整的 `host-subject`；代理拒绝或校验失败就停止。迁移到新目标需重新取得路由票据。
+
+### 服务端同时提供明文和 TLS 端口
+
+例如设置 `endpoint: {"type":"channelPorts","host":"vm.example","port":5900,"tlsPort":5901,"secureChannels":["main","inputs"]}`，并提供原有的 `tls` 或 `tlsSubject` 证书校验配置。此时主通道和输入通道只连 5901，其余通道连 5900。TLS 失败直接报错，不会重试明文。全 TLS 连接仍沿用原来的 TCP/TLS 或 Proxmox 配置。
+
+### 代理热迁移如何续票
+
+初始代理连接设置 `options.requestMigrationTickets = true`。收到 `migrationTicketRequired` 后，调用方通过自己信任的管理服务为**同一台虚拟机**申请新连接参数；事件中的目标节点只是提示。30 秒内发送 `migrationTicket`，带原 `requestId` 和 `target`（新代理地址与路由票据、TLS 配置、虚拟机密码）。拿到新的 `.vv` 时可以直接用 `HelperMigrationTarget::from_proxmox_vv` 构造回复。传 `"target":null` 即拒绝；过期或重复的回复不能用于下一次迁移。
+
+目标的每个通道都使用新路由和新凭据，不会复用源票据或改成直连。预连接失败会通知源端；若源端已要求立即切换，失败则结束会话。直接使用 Rust 库时，实现 `ProxyMigrationTickets::request` 即可：异步取票后通过给定的单次发送端返回结果，丢弃发送端即拒绝。不需要把管理平台的账号交给 helper。
 
 ## 连接顺序
 

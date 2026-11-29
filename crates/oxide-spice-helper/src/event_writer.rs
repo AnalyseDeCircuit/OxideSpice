@@ -238,6 +238,61 @@ mod tests {
     use super::*;
     use oxide_spice_helper_protocol::{HelperPixelFormat, HelperRect};
 
+    #[cfg(feature = "tls-ring")]
+    #[test]
+    fn migration_ipc_matches_only_the_pending_request_and_rejects_plain_targets() {
+        use oxide_spice_client::{MigrationDestination, ProxyMigrationTickets};
+        use oxide_spice_helper_protocol::{HelperRequest, read_request};
+        use tokio::sync::oneshot;
+        let shared = Arc::new((
+            Mutex::new(EventQueue {
+                events: VecDeque::new(),
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let broker = crate::migration::TicketBroker::new(EventSender {
+            shared: shared.clone(),
+        });
+        let d = MigrationDestination {
+            host: "node2".into(),
+            port: 0,
+            secure_port: 61002,
+            certificate_subject: Some("CN=node2".into()),
+        };
+        let (send, mut rx) = oneshot::channel();
+        broker.request(7, &d, send).unwrap();
+        let queued = shared.0.lock().unwrap().events.pop_front().unwrap().event;
+        assert!(
+            matches!(queued,HelperEvent::MigrationTicketRequired{request_id:7,host,tls_port:61002,host_subject:Some(subject),..} if host=="node2" && subject=="CN=node2")
+        );
+        assert!(broker.complete(6, None).is_err());
+        assert_eq!(
+            rx.try_recv().err(),
+            Some(oneshot::error::TryRecvError::Empty)
+        );
+        let json=br#"{"type":"migrationTicket","requestId":7,"target":{"endpoint":{"type":"httpConnect","proxyHost":"proxy","proxyPort":3128,"target":"route","tlsPort":61002},"transportSecurity":{"type":"plain"},"ticket":"test"}}
+"#;
+        let Some(HelperRequest::MigrationTicket { request_id, target }) =
+            read_request(&mut json.as_slice()).unwrap()
+        else {
+            panic!("ticket reply expected")
+        };
+        assert!(broker.complete(request_id, target).is_err());
+        assert_eq!(
+            rx.try_recv().err(),
+            Some(oneshot::error::TryRecvError::Closed)
+        );
+        let (send, mut rx) = oneshot::channel();
+        broker.request(8, &d, send).unwrap();
+        broker.close_input();
+        assert_eq!(
+            rx.try_recv().err(),
+            Some(oneshot::error::TryRecvError::Closed)
+        );
+        assert!(broker.complete(8, None).is_err());
+    }
+
     #[test]
     fn coalesces_only_the_same_surface_before_a_control_barrier() {
         let shared = Arc::new((

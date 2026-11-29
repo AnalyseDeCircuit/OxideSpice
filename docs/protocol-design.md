@@ -101,8 +101,7 @@ The classic Canvas path implements messages 302 through 313. A shared renderer a
 rectangle clips, positioned QMask bitmaps, solid and repeating pattern brushes, nearest or
 interpolated scaling, binary ROP descriptors, and arbitrary ROP3 truth tables. Stroke consumes
 bounded fixed28.4 paths with cosmetic line, dash, close, and Bezier handling. Text consumes bounded
-A1/A4/A8 raster glyphs. The client advertises a zero-byte pixmap cache, so cache-reference image
-types are not part of the negotiated stream; palette and GLZ caches remain independently bounded.
+A1/A4/A8 raster glyphs. Each Display channel advertises a separate four-megapixel pixmap cache. Cached sources, brushes and masks reuse decoded pixels by ID; invalidation lists remove IDs and a full invalidation waits for its channel barrier before clearing the cache. Palette and GLZ caches remain independent.
 
 | Format | Negotiation reality | Policy |
 | --- | --- | --- |

@@ -6,6 +6,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+http = "1"
+rustls-pki-types = "1"
 oxide-spice-protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true

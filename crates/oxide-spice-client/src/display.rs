@@ -456,19 +456,55 @@ impl Drop for VideoDecoderWorker {
     }
 }
 
+// Cache sizes on the wire are in pixels. Separate IDs keep display workers independent.
+const PIXMAP_CACHE_PIXELS: usize = 4 * 1024 * 1024;
+#[derive(Default)]
+struct ImageCaches {
+    palettes: PaletteCache,
+    pixmaps: HashMap<u64, (Arc<OwnedCompositePixels>, bool)>,
+    pixels: usize,
+}
+impl ImageCaches {
+    fn clear_pixmaps(&mut self) {
+        self.pixmaps.clear();
+        self.pixels = 0;
+    }
+    fn remove(&mut self, id: u64) {
+        if let Some((old, _)) = self.pixmaps.remove(&id) {
+            self.pixels -= old.pixels.len();
+        }
+    }
+    fn store(
+        &mut self,
+        id: u64,
+        pixels: Arc<OwnedCompositePixels>,
+        lossy: bool,
+        replace: bool,
+    ) -> Result<(), ClientError> {
+        if replace {
+            if !self.pixmaps.contains_key(&id) {
+                return Err(protocol_value_error("missing pixmap to replace"));
+            }
+            self.remove(id);
+        } else if self.pixmaps.contains_key(&id) {
+            return Err(protocol_value_error("duplicate pixmap id"));
+        }
+        if pixels.pixels.len() > PIXMAP_CACHE_PIXELS - self.pixels || self.pixmaps.len() >= 65536 {
+            return Err(resource_limit_error("pixmap cache capacity"));
+        }
+        self.pixels += pixels.pixels.len();
+        self.pixmaps.insert(id, (pixels, lossy));
+        Ok(())
+    }
+}
+
+#[derive(Default)]
 struct PaletteCache {
     entries: HashMap<u64, Arc<[[u8; 4]]>>,
     retained_bytes: usize,
 }
 
 impl PaletteCache {
-    fn new() -> Self {
-        Self {
-            entries: HashMap::new(),
-            retained_bytes: 0,
-        }
-    }
-
     fn resolve(
         &mut self,
         palette: Option<BitmapPalette<'_>>,
@@ -930,9 +966,10 @@ fn write_surface_pixel(surface_format: SurfaceFormat, destination: &mut [u8], so
 
 enum PreparedCompositeImage {
     Surface(oxide_spice_protocol::CompositeSurface),
-    Pixels(OwnedCompositePixels),
+    Pixels(Arc<OwnedCompositePixels>),
 }
 
+#[derive(Clone)]
 struct OwnedCompositePixels {
     format: SurfaceFormat,
     width: u32,
@@ -944,7 +981,7 @@ struct OwnedCompositePixels {
 async fn prepare_classic_brush(
     body: &[u8],
     brush: DisplayBrush,
-    palette_cache: &mut PaletteCache,
+    caches: &mut ImageCaches,
     image_decode_slots: &Arc<Semaphore>,
     glz_window: &Arc<GlzWindow>,
     cancel: &mut watch::Receiver<bool>,
@@ -952,23 +989,16 @@ async fn prepare_classic_brush(
     let DisplayBrush::Pattern { image, .. } = brush else {
         return Ok(None);
     };
-    prepare_composite_image(
-        body,
-        image,
-        palette_cache,
-        image_decode_slots,
-        glz_window,
-        cancel,
-    )
-    .await
-    .map(Some)
+    prepare_composite_image(body, image, caches, image_decode_slots, glz_window, cancel)
+        .await
+        .map(Some)
 }
 
 /// Prepares the optional A1 or surface image referenced by a classic QMask.
 async fn prepare_classic_mask(
     body: &[u8],
     mask: DisplayMask,
-    palette_cache: &mut PaletteCache,
+    caches: &mut ImageCaches,
     image_decode_slots: &Arc<Semaphore>,
     glz_window: &Arc<GlzWindow>,
     cancel: &mut watch::Receiver<bool>,
@@ -983,41 +1013,42 @@ async fn prepare_classic_mask(
     ) {
         return Err(unsupported_wire("compressed Canvas mask image"));
     }
-    prepare_composite_image(
-        body,
-        image,
-        palette_cache,
-        image_decode_slots,
-        glz_window,
-        cancel,
-    )
-    .await
-    .map(Some)
+    prepare_composite_image(body, image, caches, image_decode_slots, glz_window, cancel)
+        .await
+        .map(Some)
 }
 
 /// Decodes one embedded Composite image under the same bounds and cancellation paths as Draw Copy.
 async fn prepare_composite_image(
     body: &[u8],
     image: CompositeImage,
-    palette_cache: &mut PaletteCache,
+    caches: &mut ImageCaches,
     image_decode_slots: &Arc<Semaphore>,
     glz_window: &Arc<GlzWindow>,
     cancel: &mut watch::Receiver<bool>,
 ) -> Result<PreparedCompositeImage, ClientError> {
-    let CompositeImage::Embedded(descriptor) = image else {
-        let CompositeImage::Surface(surface) = image else {
-            unreachable!("Composite image variants are exhaustive")
-        };
-        return Ok(PreparedCompositeImage::Surface(surface));
+    let descriptor = match image {
+        CompositeImage::Embedded(descriptor) => descriptor,
+        CompositeImage::Surface(surface) => return Ok(PreparedCompositeImage::Surface(surface)),
+        CompositeImage::Cached { id, lossless, .. } => {
+            let (pixels, lossy) = caches
+                .pixmaps
+                .get(&id)
+                .ok_or_else(|| protocol_value_error("pixmap cache miss"))?;
+            if lossless && *lossy {
+                return Err(protocol_value_error("lossless reference to lossy pixmap"));
+            }
+            return Ok(PreparedCompositeImage::Pixels(pixels.clone()));
+        }
     };
     let embedded = EmbeddedImage::decode(
         body,
         descriptor,
         CompressedImageUpdate::DEFAULT_MAX_COMPRESSED_BYTES,
     )?;
-    match embedded {
+    let pixels = match embedded {
         EmbeddedImage::Bitmap(bitmap) => {
-            let palette = palette_cache.resolve(bitmap.palette)?;
+            let palette = caches.palettes.resolve(bitmap.palette)?;
             let format = if bitmap.format == BitmapFormat::Alpha8 {
                 SurfaceFormat::A8
             } else if bitmap.format == BitmapFormat::Rgba32 {
@@ -1079,12 +1110,12 @@ async fn prepare_composite_image(
                     }
                 }
             }
-            Ok(PreparedCompositeImage::Pixels(OwnedCompositePixels {
+            OwnedCompositePixels {
                 format,
                 width: bitmap.width,
                 height: bitmap.height,
                 pixels: rgba_bytes_into_words(rgba),
-            }))
+            }
         }
         EmbeddedImage::Jpeg(jpeg) => {
             let decode_slot = acquire_image_decode_slot(image_decode_slots, cancel).await?;
@@ -1121,7 +1152,7 @@ async fn prepare_composite_image(
                 )?;
             }
             drop(decode_slot);
-            Ok(PreparedCompositeImage::Pixels(OwnedCompositePixels {
+            OwnedCompositePixels {
                 format: if jpeg.alpha_top_down.is_some() {
                     SurfaceFormat::Argb32
                 } else {
@@ -1130,10 +1161,10 @@ async fn prepare_composite_image(
                 width,
                 height,
                 pixels: rgba_bytes_into_words(decoded.pixels),
-            }))
+            }
         }
         EmbeddedImage::Compressed(compressed) => {
-            let palette = palette_cache.resolve(compressed.palette)?;
+            let palette = caches.palettes.resolve(compressed.palette)?;
             let mut decode_slot =
                 Some(acquire_image_decode_slot(image_decode_slots, cancel).await?);
             let compressed_bytes = Arc::<[u8]>::from(compressed.compressed_bytes);
@@ -1261,9 +1292,22 @@ async fn prepare_composite_image(
                 }
             };
             drop(decode_slot);
-            Ok(PreparedCompositeImage::Pixels(decoded))
+            decoded
         }
+    };
+    let pixels = Arc::new(pixels);
+    if descriptor.image_flags & 5 != 0 {
+        caches.store(
+            descriptor.image_id,
+            pixels.clone(),
+            matches!(
+                descriptor.image_type,
+                DrawCopyImageType::Jpeg | DrawCopyImageType::JpegAlpha
+            ),
+            descriptor.image_flags & 4 != 0,
+        )?;
     }
+    Ok(PreparedCompositeImage::Pixels(pixels))
 }
 
 async fn acquire_image_decode_slot(
@@ -1361,7 +1405,7 @@ async fn composite_surface_inputs(
     };
     let mask_descriptor = match composite.mask {
         Some(CompositeImage::Surface(mask)) => Some(mask),
-        Some(CompositeImage::Embedded(_)) => {
+        Some(CompositeImage::Embedded(_) | CompositeImage::Cached { .. }) => {
             return Err(unsupported_wire("Composite embedded mask image"));
         }
         None => None,
@@ -1495,6 +1539,8 @@ async fn composite_prepared(
     let destination_handle = surface_for_update(surfaces, composite.destination_surface_id)?;
     match (&mut source, mask.as_mut()) {
         (PreparedCompositeImage::Pixels(source), Some(PreparedCompositeImage::Pixels(mask))) => {
+            let source = Arc::make_mut(source);
+            let mask = Arc::make_mut(mask);
             let mut destination = destination_handle.inner.write().await;
             render_composite(
                 &mut destination,
@@ -1510,6 +1556,7 @@ async fn composite_prepared(
             )?;
         }
         (PreparedCompositeImage::Pixels(source), Some(PreparedCompositeImage::Surface(mask))) => {
+            let source = Arc::make_mut(source);
             if mask.surface_id == composite.destination_surface_id {
                 let mut mask_pixels = destination_handle.inner.read().await.pixels.clone();
                 let mut destination = destination_handle.inner.write().await;
@@ -1553,6 +1600,7 @@ async fn composite_prepared(
             }
         }
         (PreparedCompositeImage::Pixels(source), None) => {
+            let source = Arc::make_mut(source);
             let mut destination = destination_handle.inner.write().await;
             render_composite(
                 &mut destination,
@@ -1568,6 +1616,7 @@ async fn composite_prepared(
             )?;
         }
         (PreparedCompositeImage::Surface(source), Some(PreparedCompositeImage::Pixels(mask))) => {
+            let mask = Arc::make_mut(mask);
             if source.surface_id == composite.destination_surface_id {
                 let mut source_pixels = destination_handle.inner.read().await.pixels.clone();
                 let mut destination = destination_handle.inner.write().await;
@@ -1997,13 +2046,14 @@ pub(crate) struct DisplayTaskContext {
 /// Sends the client initialization required by every newly linked Display transport.
 pub(crate) async fn initialize_display_channel<S>(
     channel: &mut Channel<S>,
+    cache_id: u8,
 ) -> Result<(), ClientError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let display_init = DisplayInit {
-        pixmap_cache_id: 0,
-        pixmap_cache_size: 0,
+        pixmap_cache_id: cache_id,
+        pixmap_cache_size: PIXMAP_CACHE_PIXELS as i64,
         glz_dictionary_id: GLZ_DICTIONARY_ID,
         glz_dictionary_window_size: i32::try_from(DEFAULT_GLZ_DICTIONARY_BYTES / 4)
             .expect("GLZ dictionary size fits protocol field"),
@@ -2051,12 +2101,12 @@ where
         #[cfg(unix)]
         gl_frame_sender,
     } = context;
-    initialize_display_channel(&mut channel).await?;
+    initialize_display_channel(&mut channel, display_channel_id).await?;
 
     let mut control = ControlState::new();
     let mut surfaces: HashMap<u32, SurfaceHandle> = HashMap::new();
     let mut streams: HashMap<u32, StreamRuntime> = HashMap::new();
-    let mut palette_cache = PaletteCache::new();
+    let mut caches = ImageCaches::default();
     let mut graphics_epoch = 1_u64;
     let mut topology = DisplayTopology {
         connection_generation,
@@ -2095,7 +2145,8 @@ where
         {
             surfaces.clear();
             streams.clear();
-            palette_cache.clear();
+            caches.palettes.clear();
+            caches.clear_pixmaps();
             glz_window.clear_for_migration(observed_migration_activation)?;
             graphics_epoch = graphics_epoch
                 .checked_add(1)
@@ -2131,13 +2182,16 @@ where
                     }
                 }
                 display_server::INVALIDATE_LIST => {
-                    let _ = InvalidateList::decode(message.body)?;
+                    for resource in InvalidateList::decode(message.body)?.resources {
+                        caches.remove(resource.id);
+                    }
                 }
                 display_server::INVALIDATE_ALL_PIXMAPS => {
                     let waits = WaitForChannels::decode(message.body)?;
                     progress
                         .wait_for(identity, serial, &waits, &mut cancel)
                         .await?;
+                    caches.clear_pixmaps();
                 }
                 display_server::INVALIDATE_PALETTE => {
                     if message.body.len() != 8 {
@@ -2146,13 +2200,13 @@ where
                     let unique_id = u64::from_le_bytes(
                         message.body.try_into().expect("validated palette id body"),
                     );
-                    palette_cache.invalidate(unique_id);
+                    caches.palettes.invalidate(unique_id);
                 }
                 display_server::INVALIDATE_ALL_PALETTES => {
                     if !message.body.is_empty() {
                         return Err(protocol_value_error("palette invalidation body"));
                     }
-                    palette_cache.clear();
+                    caches.palettes.clear();
                 }
                 display_server::RESET => {
                     if !message.body.is_empty() {
@@ -2161,7 +2215,7 @@ where
                     surfaces.clear();
                     streams.clear();
                     frame_sender.clear_channel(display_channel_id);
-                    palette_cache.clear();
+                    caches.palettes.clear();
                     graphics_epoch = graphics_epoch
                         .checked_add(1)
                         .ok_or_else(|| resource_limit_error("graphics epoch"))?;
@@ -2423,7 +2477,7 @@ where
                     let pattern = prepare_classic_brush(
                         message.body,
                         command.brush,
-                        &mut palette_cache,
+                        &mut caches,
                         &image_decode_slots,
                         &glz_window,
                         &mut cancel,
@@ -2432,7 +2486,7 @@ where
                     let mask = prepare_classic_mask(
                         message.body,
                         command.mask,
-                        &mut palette_cache,
+                        &mut caches,
                         &image_decode_slots,
                         &glz_window,
                         &mut cancel,
@@ -2455,7 +2509,7 @@ where
                     let source = prepare_composite_image(
                         message.body,
                         command.source.image,
-                        &mut palette_cache,
+                        &mut caches,
                         &image_decode_slots,
                         &glz_window,
                         &mut cancel,
@@ -2464,7 +2518,7 @@ where
                     let pattern = prepare_classic_brush(
                         message.body,
                         command.brush,
-                        &mut palette_cache,
+                        &mut caches,
                         &image_decode_slots,
                         &glz_window,
                         &mut cancel,
@@ -2473,7 +2527,7 @@ where
                     let mask = prepare_classic_mask(
                         message.body,
                         command.mask,
-                        &mut palette_cache,
+                        &mut caches,
                         &image_decode_slots,
                         &glz_window,
                         &mut cancel,
@@ -2501,7 +2555,7 @@ where
                     let source = prepare_composite_image(
                         message.body,
                         command.source.image,
-                        &mut palette_cache,
+                        &mut caches,
                         &image_decode_slots,
                         &glz_window,
                         &mut cancel,
@@ -2510,7 +2564,7 @@ where
                     let mask = prepare_classic_mask(
                         message.body,
                         command.mask,
-                        &mut palette_cache,
+                        &mut caches,
                         &image_decode_slots,
                         &glz_window,
                         &mut cancel,
@@ -2534,7 +2588,7 @@ where
                     let mask = prepare_classic_mask(
                         message.body,
                         command.mask,
-                        &mut palette_cache,
+                        &mut caches,
                         &image_decode_slots,
                         &glz_window,
                         &mut cancel,
@@ -2571,7 +2625,7 @@ where
                     let source = prepare_composite_image(
                         message.body,
                         command.source.image,
-                        &mut palette_cache,
+                        &mut caches,
                         &image_decode_slots,
                         &glz_window,
                         &mut cancel,
@@ -2580,7 +2634,7 @@ where
                     let pattern = prepare_classic_brush(
                         message.body,
                         command.brush,
-                        &mut palette_cache,
+                        &mut caches,
                         &image_decode_slots,
                         &glz_window,
                         &mut cancel,
@@ -2589,7 +2643,7 @@ where
                     let mask = prepare_classic_mask(
                         message.body,
                         command.mask,
-                        &mut palette_cache,
+                        &mut caches,
                         &image_decode_slots,
                         &glz_window,
                         &mut cancel,
@@ -2617,7 +2671,7 @@ where
                     let pattern = prepare_classic_brush(
                         message.body,
                         command.brush,
-                        &mut palette_cache,
+                        &mut caches,
                         &image_decode_slots,
                         &glz_window,
                         &mut cancel,
@@ -2639,7 +2693,7 @@ where
                     let foreground_pattern = prepare_classic_brush(
                         message.body,
                         command.foreground_brush,
-                        &mut palette_cache,
+                        &mut caches,
                         &image_decode_slots,
                         &glz_window,
                         &mut cancel,
@@ -2648,7 +2702,7 @@ where
                     let background_pattern = prepare_classic_brush(
                         message.body,
                         command.background_brush,
-                        &mut palette_cache,
+                        &mut caches,
                         &image_decode_slots,
                         &glz_window,
                         &mut cancel,
@@ -2675,7 +2729,7 @@ where
                     let source = prepare_composite_image(
                         message.body,
                         command.source_image,
-                        &mut palette_cache,
+                        &mut caches,
                         &image_decode_slots,
                         &glz_window,
                         &mut cancel,
@@ -2696,7 +2750,7 @@ where
                     let source = prepare_composite_image(
                         message.body,
                         command.source_image,
-                        &mut palette_cache,
+                        &mut caches,
                         &image_decode_slots,
                         &glz_window,
                         &mut cancel,
@@ -2731,7 +2785,7 @@ where
                     let source = prepare_composite_image(
                         message.body,
                         composite.source,
-                        &mut palette_cache,
+                        &mut caches,
                         &image_decode_slots,
                         &glz_window,
                         &mut cancel,
@@ -2742,7 +2796,7 @@ where
                             prepare_composite_image(
                                 message.body,
                                 mask,
-                                &mut palette_cache,
+                                &mut caches,
                                 &image_decode_slots,
                                 &glz_window,
                                 &mut cancel,
@@ -3230,9 +3284,61 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn pixmap_wire_references_use_replacement_and_invalidation() {
+        let mut caches = ImageCaches::default();
+        let slots = image_decode_slots();
+        let glz = glz_window();
+        let (_tx, mut cancel) = watch::channel(false);
+        let wire = |kind: u8, flags: u8, red: u8| {
+            let mut b = vec![0; 4];
+            b.extend(17u64.to_le_bytes());
+            b.extend([kind, flags]);
+            b.extend(1u32.to_le_bytes());
+            b.extend(1u32.to_le_bytes());
+            if kind == 0 {
+                b.extend([8, 4]);
+                b.extend(1u32.to_le_bytes());
+                b.extend(1u32.to_le_bytes());
+                b.extend(4u32.to_le_bytes());
+                b.extend(0u32.to_le_bytes());
+                b.extend([3, 2, red, 0]);
+            }
+            b
+        };
+        for (kind, flags, red, expected) in
+            [(0, 1, 1, 1), (103, 0, 0, 1), (0, 4, 9, 9), (106, 0, 0, 9)]
+        {
+            let b = wire(kind, flags, red);
+            let image = CompositeImage::decode_at(&b, 4).unwrap();
+            let PreparedCompositeImage::Pixels(p) =
+                prepare_composite_image(&b, image, &mut caches, &slots, &glz, &mut cancel)
+                    .await
+                    .unwrap()
+            else {
+                panic!("pixels expected")
+            };
+            assert_eq!(p.pixels[0].to_ne_bytes(), [expected, 2, 3, 255]);
+        }
+        caches.remove(17);
+        let b = wire(103, 0, 0);
+        assert!(
+            prepare_composite_image(
+                &b,
+                CompositeImage::decode_at(&b, 4).unwrap(),
+                &mut caches,
+                &slots,
+                &glz,
+                &mut cancel
+            )
+            .await
+            .is_err()
+        );
+    }
+
     #[test]
     fn palette_cache_resolves_wire_colors_and_invalidates_by_identity() {
-        let mut cache = PaletteCache::new();
+        let mut cache = PaletteCache::default();
         let inline = cache
             .resolve(Some(BitmapPalette::Inline {
                 unique_id: 17,

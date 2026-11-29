@@ -4,6 +4,7 @@ members = [
     "crates/oxide-spice-codecs",
     "crates/oxide-spice-helper",
     "crates/oxide-spice-helper-protocol",
+    "crates/oxide-spice-plugin-devices",
     "crates/oxide-spice-protocol",
 ]
 resolver = "3"

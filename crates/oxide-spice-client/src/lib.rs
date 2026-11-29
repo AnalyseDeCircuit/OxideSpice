@@ -9,10 +9,13 @@ mod error;
 mod inputs;
 mod playback;
 mod port;
+mod proxy;
 mod record;
 mod sasl;
 mod session;
 mod smartcard;
+#[cfg(feature = "tls-ring")]
+mod tls_subject;
 #[cfg(unix)]
 mod unix_stream;
 mod usbredir;
@@ -29,6 +32,7 @@ pub use oxide_spice_protocol::{
     AgentClipboardSelection, KeyboardModifiers, MonitorHead, MouseButton, MouseButtons, MouseMode,
     SMARTCARD_UNDEFINED_READER_ID, SmartcardMessageType,
 };
+pub use oxide_spice_protocol::{ChannelType, MigrationDestination};
 pub use playback::{
     PlaybackAudioSettings, PlaybackChannel, PlaybackFormat, PlaybackPackets, PlaybackPcmPacket,
     PlaybackState,
@@ -41,7 +45,9 @@ pub use session::{
     SessionState, TicketSecret, TransportSecurity,
 };
 #[cfg(feature = "tls-ring")]
-pub use session::{MigrationTlsConfiguration, MigrationTlsPolicy};
+pub use session::{
+    MigrationTlsConfiguration, MigrationTlsPolicy, ProxyMigrationTarget, ProxyMigrationTickets,
+};
 pub use smartcard::{SmartcardChannel, SmartcardInbound, SmartcardSendError, SmartcardState};
 pub use usbredir::{UsbRedirChannel, UsbRedirInbound, UsbRedirSendError, UsbRedirState};
 

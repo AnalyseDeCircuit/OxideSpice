@@ -28,11 +28,30 @@ pub async fn run_stdio() -> Result<(), HelperProcessError> {
     let event_writer = EventWriter::stdio()?;
     let events = event_writer.sender();
     let (request_sender, request_receiver) = mpsc::channel(REQUEST_QUEUE_CAPACITY);
+    #[cfg(feature = "tls-ring")]
+    let migration = std::sync::Arc::new(crate::migration::TicketBroker::new(events.clone()));
+    #[cfg(feature = "tls-ring")]
+    let reader_migration = migration.clone();
     let reader_events = events.clone();
     let _reader = std::thread::Builder::new()
         .name("oxide-spice-request-reader".to_owned())
-        .spawn(move || read_stdin_requests(request_sender, reader_events))?;
-    let runtime_result = run_helper(request_receiver, events).await;
+        .spawn(move || {
+            read_stdin_requests(
+                request_sender,
+                reader_events,
+                #[cfg(feature = "tls-ring")]
+                &reader_migration,
+            );
+            #[cfg(feature = "tls-ring")]
+            reader_migration.close_input();
+        })?;
+    let runtime_result = run_helper(
+        request_receiver,
+        events,
+        #[cfg(feature = "tls-ring")]
+        migration,
+    )
+    .await;
     event_writer.finish()?;
     runtime_result?;
     Ok(())
@@ -41,6 +60,7 @@ pub async fn run_stdio() -> Result<(), HelperProcessError> {
 fn read_stdin_requests(
     sender: mpsc::Sender<HelperRequest>,
     events: crate::event_writer::EventSender,
+    #[cfg(feature = "tls-ring")] migration: &crate::migration::TicketBroker,
 ) {
     let stdin = io::stdin();
     // A one-byte pre-handshake buffer prevents read-ahead into a pipelined Connect body.
@@ -80,7 +100,21 @@ fn read_stdin_requests(
                 return;
             }
         };
+        #[cfg(feature = "tls-ring")]
+        if let HelperRequest::MigrationTicket { request_id, target } = request {
+            if let Err(message) = migration.complete(request_id, target) {
+                let _ = events.send_control(HelperEvent::Error {
+                    category: HelperErrorCategory::Configuration,
+                    message: message.into(),
+                });
+            }
+            continue;
+        }
         let close = matches!(request, HelperRequest::Close);
+        #[cfg(feature = "tls-ring")]
+        if close {
+            migration.close_input();
+        }
         if sender.blocking_send(request).is_err() {
             return;
         }

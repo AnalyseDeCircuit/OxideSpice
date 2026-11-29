@@ -67,4 +67,6 @@ node scripts/verify-remote-desktop.mjs spice
 
 把生成的 ZIP 安装到支持 SPICE 的测试宿主：连接一台虚拟机，看画面是否持续更新；输入几个字、拖动并松开鼠标；关闭标签后再连一次。**这就是第一版的交付。** 跨平台发布和市场收录可以随后由维护者接手。
 
+开发版已提供 [`ConnectionDevices`](../crates/oxide-spice-plugin-devices/README.md)：一个连接创建一个实例，按用户选择传入四项订阅；把 helper 事件交给它处理，将返回的请求发回同一 helper。设备选择界面可以直接使用它的 USB 和读卡器列表。断开连接或关闭标签页时释放该实例。
+
 使用已发布的 **v0.1.3** 时，播放、录音、USB 重定向和智能卡都不要标成可用。后续换成支持按连接订阅的 helper，再逐项接入。

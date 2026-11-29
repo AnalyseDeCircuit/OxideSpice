@@ -27,9 +27,23 @@ The codec rejects arithmetic overflow, oversized values, truncated payloads, and
 length mismatches.
 
 Passwords and Tickets are redacted from Rust debug output and their owned allocations are cleared
-when dropped. TLS accepts caller-supplied DER trust anchors and a required server name. SASL accepts
+when dropped. TLS validates caller-supplied DER trust anchors and either a DNS name or the complete certificate subject. SASL accepts
 GSSAPI or password credentials. GSSAPI uses MIT/Heimdal on Linux, the system GSS framework on
 macOS, and native SSPI Kerberos on Windows.
+
+## Proxmox virt-viewer files
+
+Pass the contents of a freshly downloaded `.vv` to `HelperConnectOptions::from_proxmox_vv`. Keep the file and input buffer private: both the routing ticket and the guest password are transient. The result is an ordinary Connect request after Hello. Each SPICE channel opens its own HTTP CONNECT to the proxy, using the opaque `host` ticket and `tls-port` as its destination. TLS authenticates the node using the supplied CA and full `host-subject`, before sending the guest password. A new proxy destination requires a fresh ticket; migration never falls back to a direct connection.
+
+### Mixed plain/TLS servers
+
+Use `endpoint: {"type":"channelPorts","host":"vm.example","port":5900,"tlsPort":5901,"secureChannels":["main","inputs"]}` and the usual verified `transportSecurity` (`tls` or `tlsSubject`). Listed channel families always use the TLS port; the others use the plain port. A TLS error fails that link without retrying it in clear. Channel names are `main`, `display`, `inputs`, `cursor`, `playback`, `record`, `tunnel`, `smartcard`, `usbredir`, `port`, and `webdav`. Keep the existing TCP/TLS or Proxmox endpoint for all-TLS sessions.
+
+### Authorizing a proxy migration
+
+Set `options.requestMigrationTickets = true` on the initial proxy connection. On `migrationTicketRequired`, use the request ID and destination hint to obtain fresh connection details for the **same VM** from your trusted management service. Reply within 30 seconds with `migrationTicket` carrying the same `requestId` and `target` (endpoint, transportSecurity, guest ticket). In Rust, `HelperMigrationTarget::from_proxmox_vv` constructs this payload from the newly issued file. Send `"target":null` to decline. Late or duplicate replies cannot authorize another attempt. Each destination channel uses the new proxy route, guest ticket and TLS verification; none retries the original ticket or a direct connection. A failed preconnect is reported to the source; if the source has already ordered a host switch, failure ends the session.
+
+Rust library callers can instead implement `ProxyMigrationTickets::request` and set `ConnectOptions::proxy_migration_tickets`. Return promptly, then send the target on the supplied one-shot sender; dropping it declines. No management credentials are passed to the helper.
 
 ## Connection sequence
 
