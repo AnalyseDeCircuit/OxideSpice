@@ -37,8 +37,8 @@ pub use port::{PortChannel, PortInbound, PortSendError, PortState};
 pub use record::{RecordAudioSettings, RecordChannel, RecordSendError, RecordState};
 pub use sasl::{SaslCredentials, SaslOptions};
 pub use session::{
-    ConnectOptions, ConnectionEndpoint, ServerIdentity, Session, SessionState, TicketSecret,
-    TransportSecurity,
+    ChannelSubscriptions, ConnectOptions, ConnectionEndpoint, ServerIdentity, Session,
+    SessionState, TicketSecret, TransportSecurity,
 };
 #[cfg(feature = "tls-ring")]
 pub use session::{MigrationTlsConfiguration, MigrationTlsPolicy};

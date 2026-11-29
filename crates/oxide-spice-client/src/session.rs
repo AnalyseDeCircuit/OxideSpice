@@ -541,6 +541,7 @@ pub enum ConnectionEndpoint {
 // Cloning is required to authenticate independently owned channels and one pending migration.
 // Copies are bounded by validated channel maxima and remain owned by Session/MigrationManager.
 #[derive(Debug, Clone)]
+
 pub struct ConnectOptions {
     pub endpoint: ConnectionEndpoint,
     pub ticket: TicketSecret,
@@ -558,6 +559,7 @@ pub struct ConnectOptions {
     pub maximum_smartcard_channels: usize,
     pub maximum_port_channels: usize,
     pub enable_gl_scanout: bool,
+    pub subscriptions: ChannelSubscriptions,
 }
 
 impl ConnectOptions {
@@ -583,6 +585,7 @@ impl ConnectOptions {
             maximum_smartcard_channels: DEFAULT_MAX_SMARTCARD_CHANNELS,
             maximum_port_channels: DEFAULT_MAX_PORT_CHANNELS,
             enable_gl_scanout: true,
+            subscriptions: ChannelSubscriptions::default(),
         }
     }
 
@@ -592,6 +595,30 @@ impl ConnectOptions {
         let mut options = Self::new("localhost", 1, ticket);
         options.endpoint = ConnectionEndpoint::Unix { path: path.into() };
         options
+    }
+}
+
+/// Optional channel families the caller intends to consume.
+///
+/// SPICE servers advertise every channel they can serve; a client must only link the
+/// families it actually consumes, otherwise an unsubscribed side channel can fail and
+/// tear down the whole session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChannelSubscriptions {
+    pub playback: bool,
+    pub record: bool,
+    pub usbredir: bool,
+    pub smartcard: bool,
+}
+
+impl Default for ChannelSubscriptions {
+    fn default() -> Self {
+        Self {
+            playback: true,
+            record: true,
+            usbredir: true,
+            smartcard: true,
+        }
     }
 }
 
@@ -872,6 +899,7 @@ impl Session {
             .channels
             .iter()
             .filter(|channel| channel.channel_type == ChannelType::Playback)
+            .filter(|_| options.subscriptions.playback)
             .copied()
             .collect();
         if playback_ids.len() > options.maximum_playback_channels {
@@ -909,6 +937,7 @@ impl Session {
             .channels
             .iter()
             .filter(|channel| channel.channel_type == ChannelType::Record)
+            .filter(|_| options.subscriptions.record)
             .copied()
             .collect();
         if record_ids.len() > options.maximum_record_channels {
@@ -946,6 +975,7 @@ impl Session {
             .channels
             .iter()
             .filter(|channel| channel.channel_type == ChannelType::UsbRedirection)
+            .filter(|_| options.subscriptions.usbredir)
             .copied()
             .collect();
         if usbredir_ids.len() > options.maximum_usbredir_channels {
@@ -976,6 +1006,7 @@ impl Session {
             .channels
             .iter()
             .filter(|channel| channel.channel_type == ChannelType::Smartcard)
+            .filter(|_| options.subscriptions.smartcard)
             .copied()
             .collect();
         if smartcard_ids.len() > options.maximum_smartcard_channels {
@@ -3805,6 +3836,79 @@ mod tests {
         session.shutdown().await.expect("switch-host shutdown");
         source_server.await.expect("source server task");
         target_server.await.expect("target server task");
+    }
+
+    /// The helper never consumes Playback, so the server advertising one must
+    /// not spawn a task nobody reads from: that task ends, and the session used
+    /// to treat the ended task as fatal. The session must survive, and the
+    /// client must not open the channel at all.
+    #[tokio::test]
+    async fn unsubscribed_channels_are_not_linked_and_keep_the_session_alive() {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind fake SPICE server");
+        let port = listener.local_addr().expect("listener address").port();
+        let private_key = RsaPrivateKey::new(&mut OsRng, 1024).expect("test RSA key");
+        let server = tokio::spawn(async move {
+            let (mut main_stream, _) = listener.accept().await.expect("Main connection");
+            accept_link(&mut main_stream, &private_key, 0, ChannelType::Main, 0).await;
+
+            let mut main_init = Vec::with_capacity(32);
+            for field in [TEST_SESSION_ID, 1, 3, 2, 1, 1, 0, 0] {
+                main_init.extend_from_slice(&field.to_le_bytes());
+            }
+            write_mini_message(&mut main_stream, main_server::INIT, &main_init).await;
+            let (message_type, body) = read_mini_message(&mut main_stream).await;
+            assert_eq!(message_type, main_client::ATTACH_CHANNELS);
+            assert!(body.is_empty());
+
+            let mut channels = 5_u32.to_le_bytes().to_vec();
+            channels.extend_from_slice(&[ChannelType::Display as u8, 0]);
+            channels.extend_from_slice(&[ChannelType::Playback as u8, 0]);
+            channels.extend_from_slice(&[ChannelType::Record as u8, 0]);
+            channels.extend_from_slice(&[ChannelType::UsbRedirection as u8, 0]);
+            channels.extend_from_slice(&[ChannelType::Smartcard as u8, 0]);
+            write_mini_message(&mut main_stream, main_server::CHANNELS_LIST, &channels).await;
+
+            let (mut display_stream, _) = listener.accept().await.expect("Display connection");
+            accept_link(
+                &mut display_stream,
+                &private_key,
+                TEST_SESSION_ID,
+                ChannelType::Display,
+                0,
+            )
+            .await;
+            let (message_type, display_init) = read_mini_message(&mut display_stream).await;
+            assert_eq!(message_type, oxide_spice_protocol::display_client::INIT);
+            assert_eq!(display_init.len(), 14);
+
+            // Nothing else may connect: an unsubscribed Playback link would be
+            // the only remaining channel the client could open here.
+            let stray = tokio::time::timeout(Duration::from_millis(300), listener.accept()).await;
+            assert!(
+                stray.is_err(),
+                "client opened a channel it never subscribed to"
+            );
+        });
+
+        let mut options = ConnectOptions::new("127.0.0.1", port, TicketSecret::new("test-ticket"));
+        options.subscriptions.playback = false;
+        options.subscriptions.record = false;
+        options.subscriptions.usbredir = false;
+        options.subscriptions.smartcard = false;
+        let mut session = Session::connect(options).await.expect("session connects");
+        assert_eq!(session.session_id(), TEST_SESSION_ID);
+        assert_eq!(session.state(), SessionState::Running);
+        assert!(session.playback_channels().is_empty());
+        assert!(session.take_playback_packets().is_none());
+        assert!(session.take_record_channels().is_empty());
+        assert!(session.take_usbredir_channels().is_empty());
+
+        server.await.expect("fake server task");
+        // The session's Display task is still running after the observation
+        // window; dropping it here is the shutdown path, not a failure.
+        drop(session);
     }
 
     async fn write_test_main_init(stream: &mut TcpStream, session_id: u32) {
