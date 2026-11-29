@@ -11,12 +11,12 @@ use oxide_spice_client::tls::pki_types::CertificateDer;
 use oxide_spice_client::tls::{ClientConfig, RootCertStore};
 use oxide_spice_client::{
     AgentClipboardSelection, AgentEvent, AgentEvents, AgentFeatures, AgentHandle, AgentSendError,
-    AgentState, ClientError, ConnectOptions, CursorEvents, DisplayTopologyEvents, ErrorCategory,
-    FileTransferMetadata, FileTransferState, GuestMonitor, GuestMonitorLayout, InputSendError,
-    InputsHandle, KeyboardModifiers, MouseButton, MouseButtons, PlaybackAudioSettings,
-    PlaybackPackets, PlaybackState, PointerPosition, PortChannel, PortInbound, PortState,
-    RecordAudioSettings, RecordChannel, RecordState, SaslCredentials, SaslOptions, Session,
-    SmartcardChannel, TicketSecret, TransportSecurity, UsbRedirChannel,
+    AgentState, ChannelSubscriptions, ClientError, ConnectOptions, CursorEvents,
+    DisplayTopologyEvents, ErrorCategory, FileTransferMetadata, FileTransferState, GuestMonitor,
+    GuestMonitorLayout, InputSendError, InputsHandle, KeyboardModifiers, MouseButton, MouseButtons,
+    PlaybackAudioSettings, PlaybackPackets, PlaybackState, PointerPosition, PortChannel,
+    PortInbound, PortState, RecordAudioSettings, RecordChannel, RecordState, SaslCredentials,
+    SaslOptions, Session, SmartcardChannel, TicketSecret, TransportSecurity, UsbRedirChannel,
 };
 #[cfg(feature = "tls-ring")]
 use oxide_spice_client::{MigrationTlsConfiguration, MigrationTlsPolicy};
@@ -423,6 +423,14 @@ fn build_connect_options(
         }
     };
     connect_options.enable_gl_scanout = false;
+    // The helper does not consume optional SPICE channels yet. Linking them lets an
+    // unsubscribed side channel fail and abort the whole session, so leave them unlinked.
+    connect_options.subscriptions = ChannelSubscriptions {
+        playback: false,
+        record: false,
+        usbredir: false,
+        smartcard: false,
+    };
     connect_options.transport_security = match transport_security {
         HelperTransportSecurity::Plain => TransportSecurity::Plain,
         HelperTransportSecurity::Tls {
