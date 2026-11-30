@@ -1377,9 +1377,12 @@ async fn handle_request(
             file_name,
             size,
         } => start_file_transfer(resources, events.clone(), transfer_id, file_name, size),
-        HelperRequest::FileTransferData { transfer_id, data } => {
-            send_file_transfer_command(resources, events, transfer_id, FileTransferCommand::Data(data))
-        }
+        HelperRequest::FileTransferData { transfer_id, data } => send_file_transfer_command(
+            resources,
+            events,
+            transfer_id,
+            FileTransferCommand::Data(data),
+        ),
         HelperRequest::FileTransferFinish { transfer_id } => {
             send_file_transfer_command(resources, events, transfer_id, FileTransferCommand::Finish)
         }

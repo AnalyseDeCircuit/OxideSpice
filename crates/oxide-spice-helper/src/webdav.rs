@@ -440,10 +440,8 @@ mod tests {
 
     #[tokio::test]
     async fn multiplexed_clients_serve_concurrent_http_requests_independently() {
-        let dir = std::env::temp_dir().join(format!(
-            "oxide-spice-webdav-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("oxide-spice-webdav-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.txt"), b"alpha").unwrap();
@@ -491,7 +489,10 @@ mod tests {
             }
         })
         .await;
-        assert!(finished.is_ok(), "server did not emit close frames while inbound stayed open");
+        assert!(
+            finished.is_ok(),
+            "server did not emit close frames while inbound stayed open"
+        );
         drop(client_a);
         drop(client_b);
 

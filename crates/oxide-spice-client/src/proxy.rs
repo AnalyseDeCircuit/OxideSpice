@@ -148,7 +148,10 @@ mod tests {
             let mut received = vec![0; expected.len()];
             proxy.read_exact(&mut received).await.unwrap();
             assert_eq!(received, expected);
-            proxy.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await.unwrap();
+            proxy
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
         };
         let (result, ()) = tokio::join!(
             connect(&mut client, "host.example", 5901, Some(&creds)),

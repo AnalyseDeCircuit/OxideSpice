@@ -278,10 +278,8 @@ mod tests {
             Security::Plain
         ));
 
-        let ca_path = std::env::temp_dir().join(format!(
-            "oxide-spice-vv-ca-{}.pem",
-            std::process::id()
-        ));
+        let ca_path =
+            std::env::temp_dir().join(format!("oxide-spice-vv-ca-{}.pem", std::process::id()));
         std::fs::write(
             &ca_path,
             "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n",

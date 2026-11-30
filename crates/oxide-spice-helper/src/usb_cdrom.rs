@@ -706,7 +706,8 @@ pub async fn run_virtual_cdrom(
 
     if connected {
         let wide_ids = decoder.uses_64_bit_ids();
-        if let Ok(disconnect) = encode_usbredir_packet(USB_REDIR_DEVICE_DISCONNECT, 0, &[], wide_ids)
+        if let Ok(disconnect) =
+            encode_usbredir_packet(USB_REDIR_DEVICE_DISCONNECT, 0, &[], wide_ids)
         {
             let _ = channel.write(&disconnect).await;
         }
@@ -866,7 +867,8 @@ where
 
     if connected {
         let wide_ids = decoder.uses_64_bit_ids();
-        if let Ok(disconnect) = encode_usbredir_packet(USB_REDIR_DEVICE_DISCONNECT, 0, &[], wide_ids)
+        if let Ok(disconnect) =
+            encode_usbredir_packet(USB_REDIR_DEVICE_DISCONNECT, 0, &[], wide_ids)
         {
             let _ = channel.write(&disconnect).await;
         }
@@ -1006,8 +1008,7 @@ fn handle_usbredir_packet(
             let value = u16::from_le_bytes(packet.payload[4..6].try_into().expect("value"));
             let index = u16::from_le_bytes(packet.payload[6..8].try_into().expect("index"));
             let length = u16::from_le_bytes(packet.payload[8..10].try_into().expect("length"));
-            let (status, data) =
-                device.handle_control(request_type, request, value, index, length);
+            let (status, data) = device.handle_control(request_type, request, value, index, length);
             let reply_len = u16::try_from(data.len()).unwrap_or(u16::MAX);
             let mut body = Vec::with_capacity(10 + data.len());
             body.push(endpoint);
@@ -1033,8 +1034,7 @@ fn handle_usbredir_packet(
             }
             let endpoint = packet.payload[0];
             let len_low = u16::from_le_bytes(packet.payload[2..4].try_into().expect("len_low"));
-            let stream_id =
-                u32::from_le_bytes(packet.payload[4..8].try_into().expect("stream_id"));
+            let stream_id = u32::from_le_bytes(packet.payload[4..8].try_into().expect("stream_id"));
             let len_high = if has_32bit_len {
                 u16::from_le_bytes(packet.payload[8..10].try_into().expect("len_high"))
             } else {
@@ -1097,10 +1097,8 @@ mod tests {
 
     #[test]
     fn virtual_cdrom_serves_scsi_inquiry_capacity_toc_and_read10() {
-        let iso = std::env::temp_dir().join(format!(
-            "oxide-spice-cdrom-test-{}.iso",
-            std::process::id()
-        ));
+        let iso =
+            std::env::temp_dir().join(format!("oxide-spice-cdrom-test-{}.iso", std::process::id()));
         let mut image = vec![0u8; (CDROM_SECTOR_BYTES * 2 + 128) as usize];
         image[0..5].copy_from_slice(b"BOOT0");
         image[CDROM_SECTOR_BYTES as usize..CDROM_SECTOR_BYTES as usize + 5]
@@ -1131,7 +1129,12 @@ mod tests {
         assert_eq!(csw[12], CSW_STATUS_FAILED);
 
         // READ CAPACITY(10) reports last LBA = 2, block size = 2048.
-        let cbw = build_cbw(3, 8, 0x80, &[SCSI_READ_CAPACITY_10, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let cbw = build_cbw(
+            3,
+            8,
+            0x80,
+            &[SCSI_READ_CAPACITY_10, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        );
         assert_eq!(dev.handle_bulk_out(&cbw), USB_REDIR_SUCCESS);
         let (_, cap) = dev.handle_bulk_in(8);
         assert_eq!(u32::from_be_bytes(cap[0..4].try_into().unwrap()), 2);
