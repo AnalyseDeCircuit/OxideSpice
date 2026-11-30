@@ -5,13 +5,14 @@ use std::sync::{Arc, Mutex};
 
 use oxide_spice_protocol::{
     AGENT_PROTOCOL, AgentAudioVolumeSync, AgentCapabilities, AgentClipboardSelection,
-    AgentClipboardType, AgentDisplayDevice, AgentFileTransferFailure, AgentFileTransferStatus,
-    AgentMessage, AgentMonitorConfig, AgentStreamDecoder, CapabilitySet, OutboundAgentMessage,
-    agent_capability, agent_message, decode_audio_volume_sync, decode_clipboard_data,
-    decode_clipboard_grab, decode_clipboard_release, decode_clipboard_request,
-    decode_file_transfer_failure, decode_file_transfer_status, decode_graphics_device_info,
-    encode_agent_tokens, encode_audio_volume_sync, encode_clipboard_data, encode_clipboard_grab,
-    encode_clipboard_release, encode_clipboard_request, encode_file_transfer_data,
+    AgentClipboardType, AgentDisplayConfig, AgentDisplayDevice, AgentFileTransferFailure,
+    AgentFileTransferStatus, AgentMessage, AgentMonitorConfig, AgentStreamDecoder, CapabilitySet,
+    OutboundAgentMessage, agent_capability, agent_message, decode_audio_volume_sync,
+    decode_clipboard_data, decode_clipboard_grab, decode_clipboard_release,
+    decode_clipboard_request, decode_file_transfer_failure, decode_file_transfer_status,
+    decode_graphics_device_info, encode_agent_tokens, encode_audio_volume_sync,
+    encode_clipboard_data, encode_clipboard_grab, encode_clipboard_release,
+    encode_clipboard_request, encode_display_config, encode_file_transfer_data,
     encode_file_transfer_start, encode_file_transfer_status, encode_monitors_config, main_client,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -32,6 +33,7 @@ pub struct AgentFeatures {
     pub clipboard_by_demand: bool,
     pub clipboard_selection: bool,
     pub clipboard_grab_serial: bool,
+    pub display_config: bool,
     pub monitor_config: bool,
     pub sparse_monitors: bool,
     pub monitor_positions: bool,
@@ -469,6 +471,13 @@ pub(crate) enum AgentCommand {
         transfer_id: u32,
         completion: oneshot::Sender<Result<(), AgentSendError>>,
     },
+    SetDisplayConfig {
+        agent_generation: u64,
+        config: AgentDisplayConfig,
+    },
+    SetMaxClipboardBytes {
+        bytes: usize,
+    },
 }
 
 pub(crate) struct FileTransferRegistration {
@@ -485,6 +494,7 @@ pub struct AgentHandle {
     layout_sender: watch::Sender<Option<GuestMonitorLayout>>,
     audio_volume_receiver: watch::Receiver<Option<AgentAudioVolumeState>>,
     graphics_device_receiver: watch::Receiver<Option<AgentGraphicsDeviceState>>,
+    max_clipboard_bytes: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl std::fmt::Debug for AgentHandle {
@@ -721,13 +731,55 @@ impl AgentHandle {
         data: Arc<[u8]>,
     ) -> Result<(), AgentSendError> {
         let generation = self.ready_generation()?;
-        if data.len() > MAX_CLIPBOARD_BYTES {
+        let limit = self
+            .max_clipboard_bytes
+            .load(std::sync::atomic::Ordering::Acquire);
+        if data.len() > limit {
             return Err(AgentSendError::ResourceLimit);
         }
         self.send(AgentCommand::ProvideClipboard {
             agent_generation: generation,
             request_id,
             data,
+        })
+        .await
+    }
+
+    /// Updates the maximum clipboard payload size enforced by this session and
+    /// advertises it to the guest agent when supported.
+    pub async fn set_max_clipboard_bytes(&self, bytes: usize) -> Result<(), AgentSendError> {
+        let clamped = bytes.min(i32::MAX as usize);
+        self.max_clipboard_bytes
+            .store(clamped, std::sync::atomic::Ordering::Release);
+        self.send(AgentCommand::SetMaxClipboardBytes { bytes: clamped })
+            .await
+    }
+
+    /// Requests guest desktop visual-effect or color-depth changes via `VD_AGENT_DISPLAY_CONFIG`.
+    pub async fn set_display_config(
+        &self,
+        config: AgentDisplayConfig,
+    ) -> Result<(), AgentSendError> {
+        let state = self.state_receiver.borrow().clone();
+        let (agent_generation, features) = match state {
+            AgentState::Ready {
+                agent_generation,
+                features,
+                ..
+            } => (agent_generation, features),
+            _ => return Err(AgentSendError::Unavailable),
+        };
+        if !features.display_config {
+            return Err(AgentSendError::Unsupported);
+        }
+        if let Some(depth) = config.color_depth
+            && !matches!(depth, 16 | 32)
+        {
+            return Err(AgentSendError::InvalidData);
+        }
+        self.send(AgentCommand::SetDisplayConfig {
+            agent_generation,
+            config,
         })
         .await
     }
@@ -846,6 +898,7 @@ pub(crate) struct AgentTaskPaths {
     pub audio_volume: watch::Sender<Option<AgentAudioVolumeState>>,
     pub graphics_devices: watch::Sender<Option<AgentGraphicsDeviceState>>,
     pub credit_returns: Arc<AgentCreditReturns>,
+    pub max_clipboard_bytes: usize,
 }
 
 #[derive(Debug)]
@@ -931,7 +984,10 @@ pub(crate) fn inbound_credit(
 
 pub(crate) fn agent_paths(
     connection_generation: u64,
+    max_clipboard_bytes: usize,
 ) -> (AgentHandle, AgentEvents, AgentTaskPaths) {
+    let clamped_clipboard = max_clipboard_bytes.min(i32::MAX as usize);
+    let max_clipboard_atomic = Arc::new(std::sync::atomic::AtomicUsize::new(clamped_clipboard));
     let (command_sender, commands) = mpsc::channel(AGENT_COMMAND_QUEUE_CAPACITY);
     let (state, state_receiver) = watch::channel(AgentState::Disconnected {
         connection_generation,
@@ -952,6 +1008,7 @@ pub(crate) fn agent_paths(
             layout_sender,
             audio_volume_receiver,
             graphics_device_receiver,
+            max_clipboard_bytes: max_clipboard_atomic,
         },
         AgentEvents {
             receiver: event_receiver,
@@ -965,6 +1022,7 @@ pub(crate) fn agent_paths(
             audio_volume,
             graphics_devices,
             credit_returns,
+            max_clipboard_bytes: clamped_clipboard,
         },
     )
 }
@@ -976,6 +1034,7 @@ pub(crate) fn features_from_capabilities(capabilities: &CapabilitySet) -> AgentF
         clipboard_by_demand: capabilities.contains(agent_capability::CLIPBOARD_BY_DEMAND),
         clipboard_selection: capabilities.contains(agent_capability::CLIPBOARD_SELECTION),
         clipboard_grab_serial: capabilities.contains(agent_capability::CLIPBOARD_GRAB_SERIAL),
+        display_config: capabilities.contains(agent_capability::DISPLAY_CONFIG),
         monitor_config: capabilities.contains(agent_capability::MONITORS_CONFIG),
         sparse_monitors: capabilities.contains(agent_capability::SPARSE_MONITORS_CONFIG),
         monitor_positions: capabilities.contains(agent_capability::MONITORS_CONFIG_POSITION),
@@ -1034,6 +1093,7 @@ pub(crate) struct AgentRuntime {
     outbound_completion: Option<oneshot::Sender<Result<(), AgentSendError>>>,
     announce_pending: bool,
     max_clipboard_pending: bool,
+    max_clipboard_bytes: usize,
     sent_layout_generation: u64,
     layout_dirty: bool,
     offer_revision: u64,
@@ -1069,6 +1129,7 @@ impl AgentRuntime {
             audio_volume,
             graphics_devices,
             credit_returns,
+            max_clipboard_bytes,
         } = paths;
         (
             Self {
@@ -1091,6 +1152,7 @@ impl AgentRuntime {
                 outbound_completion: None,
                 announce_pending: false,
                 max_clipboard_pending: false,
+                max_clipboard_bytes,
                 sent_layout_generation: 0,
                 layout_dirty: false,
                 offer_revision: 0,
@@ -1241,7 +1303,7 @@ impl AgentRuntime {
         }
         if self.max_clipboard_pending {
             self.max_clipboard_pending = false;
-            let maximum = i32::try_from(MAX_CLIPBOARD_BYTES)
+            let maximum = i32::try_from(self.max_clipboard_bytes)
                 .expect("clipboard limit fits signed Agent field");
             self.queue(agent_message::MAX_CLIPBOARD, maximum.to_le_bytes().to_vec())?;
             return Ok(());
@@ -1330,6 +1392,19 @@ impl AgentRuntime {
     }
 
     pub fn accept_command(&mut self, command: AgentCommand) -> Result<(), ClientError> {
+        if let AgentCommand::SetMaxClipboardBytes { bytes } = command {
+            self.max_clipboard_bytes = bytes.min(i32::MAX as usize);
+            if self.ready
+                && self
+                    .peer_capabilities
+                    .contains(agent_capability::MAX_CLIPBOARD)
+            {
+                let maximum = i32::try_from(self.max_clipboard_bytes)
+                    .expect("clipboard limit fits signed Agent field");
+                self.queue(agent_message::MAX_CLIPBOARD, maximum.to_le_bytes().to_vec())?;
+            }
+            return Ok(());
+        }
         let command_generation = match &command {
             AgentCommand::SyncAudioVolume {
                 agent_generation, ..
@@ -1354,7 +1429,11 @@ impl AgentRuntime {
             }
             | AgentCommand::CancelFile {
                 agent_generation, ..
+            }
+            | AgentCommand::SetDisplayConfig {
+                agent_generation, ..
             } => *agent_generation,
+            AgentCommand::SetMaxClipboardBytes { .. } => unreachable!(),
         };
         if command_generation != self.generation || !self.ready {
             match command {
@@ -1449,7 +1528,7 @@ impl AgentRuntime {
                 else {
                     return Ok(());
                 };
-                if generation != self.generation || data.len() > MAX_CLIPBOARD_BYTES {
+                if generation != self.generation || data.len() > self.max_clipboard_bytes {
                     return Ok(());
                 }
                 validate_clipboard_payload(clipboard_type, &data)?;
@@ -1573,6 +1652,25 @@ impl AgentRuntime {
                     payload,
                     completion,
                 )?;
+            }
+            AgentCommand::SetDisplayConfig { config, .. } => {
+                if !features.display_config {
+                    return Ok(());
+                }
+                let payload = encode_display_config(&config)?;
+                self.queue(agent_message::DISPLAY_CONFIG, payload)?;
+            }
+            AgentCommand::SetMaxClipboardBytes { bytes } => {
+                self.max_clipboard_bytes = bytes.min(i32::MAX as usize);
+                if self.ready
+                    && self
+                        .peer_capabilities
+                        .contains(agent_capability::MAX_CLIPBOARD)
+                {
+                    let maximum = i32::try_from(self.max_clipboard_bytes)
+                        .expect("clipboard limit fits signed Agent field");
+                    self.queue(agent_message::MAX_CLIPBOARD, maximum.to_le_bytes().to_vec())?;
+                }
             }
         }
         Ok(())
@@ -1738,7 +1836,7 @@ impl AgentRuntime {
             agent_message::CLIPBOARD => {
                 let data = decode_clipboard_data(&message.payload, selection_supported)?;
                 let clipboard_type = AgentClipboardType::try_from(data.clipboard_type)?;
-                if data.data.len() > MAX_CLIPBOARD_BYTES {
+                if data.data.len() > self.max_clipboard_bytes {
                     return Err(resource_error("Agent clipboard data"));
                 }
                 validate_clipboard_payload(clipboard_type, data.data)?;
@@ -1934,6 +2032,7 @@ impl AgentRuntime {
 fn local_agent_capabilities() -> Result<CapabilitySet, ClientError> {
     CapabilitySet::from_bits([
         agent_capability::MONITORS_CONFIG,
+        agent_capability::DISPLAY_CONFIG,
         agent_capability::REPLY,
         agent_capability::CLIPBOARD_BY_DEMAND,
         agent_capability::CLIPBOARD_SELECTION,

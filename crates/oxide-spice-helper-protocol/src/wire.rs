@@ -65,6 +65,12 @@ pub enum HelperEndpoint {
         proxy_port: u16,
         target: HelperSecret,
         tls_port: u16,
+        #[serde(default)]
+        https: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        username: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<HelperSecret>,
     },
     Tcp {
         host: String,
@@ -224,6 +230,74 @@ pub struct HelperConnectOptions {
     pub subscriptions: HelperChannelSubscriptions,
     #[serde(default)]
     pub request_migration_tickets: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_clipboard_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_ciphers: Option<String>,
+}
+
+/// Guest desktop visual-effect and color-depth settings (`VD_AGENT_DISPLAY_CONFIG`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HelperDisplayConfig {
+    #[serde(default)]
+    pub disable_wallpaper: bool,
+    #[serde(default)]
+    pub disable_font_smooth: bool,
+    #[serde(default)]
+    pub disable_animation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_depth: Option<u32>,
+}
+
+/// Preferred SPICE image compression mode sent on Display channels.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HelperImageCompression {
+    Off,
+    AutoGlz,
+    AutoLz,
+    Quic,
+    Glz,
+    Lz,
+    Lz4,
+}
+
+impl From<HelperImageCompression> for oxide_spice_protocol::ImageCompression {
+    fn from(value: HelperImageCompression) -> Self {
+        match value {
+            HelperImageCompression::Off => Self::Off,
+            HelperImageCompression::AutoGlz => Self::AutoGlz,
+            HelperImageCompression::AutoLz => Self::AutoLz,
+            HelperImageCompression::Quic => Self::Quic,
+            HelperImageCompression::Glz => Self::Glz,
+            HelperImageCompression::Lz => Self::Lz,
+            HelperImageCompression::Lz4 => Self::Lz4,
+        }
+    }
+}
+
+/// Preferred SPICE video codec sent in priority order on Display channels.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HelperVideoCodec {
+    Mjpeg,
+    Vp8,
+    H264,
+    Vp9,
+    H265,
+}
+
+impl From<HelperVideoCodec> for oxide_spice_protocol::VideoCodec {
+    fn from(value: HelperVideoCodec) -> Self {
+        match value {
+            HelperVideoCodec::Mjpeg => Self::Mjpeg,
+            HelperVideoCodec::Vp8 => Self::Vp8,
+            HelperVideoCodec::H264 => Self::H264,
+            HelperVideoCodec::Vp9 => Self::Vp9,
+            HelperVideoCodec::H265 => Self::H265,
+        }
+    }
 }
 
 fn plain_transport_security() -> HelperTransportSecurity {
@@ -480,6 +554,25 @@ pub enum HelperRequest {
         channel_id: u8,
         device: HelperUsbDeviceIdentity,
     },
+    StartVirtualCdrom {
+        channel_id: u8,
+        path: PathBuf,
+    },
+    StopVirtualCdrom {
+        channel_id: u8,
+    },
+    SetDisplayConfig {
+        config: HelperDisplayConfig,
+    },
+    SetDisplayQuality {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image_compression: Option<HelperImageCompression>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        video_codecs: Option<Vec<HelperVideoCodec>>,
+    },
+    SetMaxClipboardBytes {
+        bytes: usize,
+    },
     StartSoftwareSmartcard {
         channel_id: u8,
         database: PathBuf,
@@ -602,6 +695,31 @@ impl fmt::Debug for HelperRequest {
             Self::StopUsbRedirection { channel_id } => formatter
                 .debug_tuple("StopUsbRedirection")
                 .field(channel_id)
+                .finish(),
+            Self::StartVirtualCdrom { channel_id, path } => formatter
+                .debug_struct("StartVirtualCdrom")
+                .field("channel_id", channel_id)
+                .field("path", path)
+                .finish(),
+            Self::StopVirtualCdrom { channel_id } => formatter
+                .debug_tuple("StopVirtualCdrom")
+                .field(channel_id)
+                .finish(),
+            Self::SetDisplayConfig { config } => formatter
+                .debug_tuple("SetDisplayConfig")
+                .field(config)
+                .finish(),
+            Self::SetDisplayQuality {
+                image_compression,
+                video_codecs,
+            } => formatter
+                .debug_struct("SetDisplayQuality")
+                .field("image_compression", image_compression)
+                .field("video_codecs", video_codecs)
+                .finish(),
+            Self::SetMaxClipboardBytes { bytes } => formatter
+                .debug_tuple("SetMaxClipboardBytes")
+                .field(bytes)
                 .finish(),
             Self::StartUsbRedirection { channel_id, device } => formatter
                 .debug_struct("StartUsbRedirection")
@@ -1860,6 +1978,8 @@ mod tests {
                 ticket: HelperSecret::new("ticket-secret"),
                 request_migration_tickets: false,
                 subscriptions: Default::default(),
+                max_clipboard_bytes: None,
+                tls_ciphers: None,
                 transport_security: HelperTransportSecurity::Plain,
                 sasl: Some(HelperSasl::Password {
                     hostname: "example.test".to_owned(),

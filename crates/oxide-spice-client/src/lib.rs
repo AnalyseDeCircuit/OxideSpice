@@ -20,17 +20,20 @@ mod tls_subject;
 mod unix_stream;
 mod usbredir;
 
+pub use channel::{AsyncStream, BoxedStream};
 pub use cursor::{CursorEvents, CursorShape, CursorState};
 pub use display::{
-    DisplayTopology, DisplayTopologyEvents, FrameEvent, FrameSnapshot, PixelFormat, SurfaceHandle,
+    DisplayQualityPreferences, DisplayTopology, DisplayTopologyEvents, FrameEvent, FrameSnapshot,
+    PixelFormat, SurfaceHandle,
 };
 #[cfg(unix)]
 pub use display::{DmaBufPlane, DmaBufScanout, GlFrame, GlFrameEvents};
 pub use error::{ClientError, ErrorCategory};
 pub use inputs::{InputSendError, InputsHandle, PointerPosition};
 pub use oxide_spice_protocol::{
-    AgentClipboardSelection, KeyboardModifiers, MonitorHead, MouseButton, MouseButtons, MouseMode,
-    SMARTCARD_UNDEFINED_READER_ID, SmartcardMessageType,
+    AgentClipboardSelection, AgentDisplayConfig, ImageCompression, KeyboardModifiers, MonitorHead,
+    MouseButton, MouseButtons, MouseMode, SMARTCARD_UNDEFINED_READER_ID, SmartcardMessageType,
+    VideoCodec,
 };
 pub use oxide_spice_protocol::{ChannelType, MigrationDestination};
 pub use playback::{
@@ -38,13 +41,15 @@ pub use playback::{
     PlaybackState,
 };
 pub use port::{PortChannel, PortInbound, PortSendError, PortState, PortStateEvents};
+pub use proxy::ProxyCredentials;
 pub use record::{
     RecordAudioSettings, RecordChannel, RecordSendError, RecordState, RecordStateEvents,
 };
 pub use sasl::{SaslCredentials, SaslOptions};
 pub use session::{
-    ChannelSubscriptions, ConnectOptions, ConnectionEndpoint, ServerIdentity, Session,
-    SessionState, TicketSecret, TransportSecurity,
+    ChannelConnector, ChannelSubscriptions, ConnectOptions, ConnectionEndpoint,
+    PreconnectedChannelConnector, ServerIdentity, Session, SessionState, TicketSecret,
+    TransportSecurity,
 };
 #[cfg(feature = "tls-ring")]
 pub use session::{

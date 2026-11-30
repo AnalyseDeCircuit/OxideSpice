@@ -142,6 +142,8 @@ fn incompatible_hello_rejects_pipelined_credentials_without_disclosure() {
                 sasl: None,
                 request_migration_tickets: false,
                 subscriptions: Default::default(),
+                max_clipboard_bytes: None,
+                tls_ciphers: None,
             },
         },
     );
@@ -185,6 +187,8 @@ fn legacy_connect_as_first_request_is_rejected_without_disclosure() {
                 sasl: None,
                 request_migration_tickets: false,
                 subscriptions: Default::default(),
+                max_clipboard_bytes: None,
+                tls_ciphers: None,
             },
         },
     )

@@ -44,18 +44,20 @@ impl ViewerFile {
             Some("1" | "true") => Ok(true),
             _ => Err(Error(k)),
         };
-        for k in [
-            "tls-ciphers",
-            "ciphers",
-            "ca-file",
-            "cert",
-            "proxy-user",
-            "proxy-password",
-        ] {
-            if get(k).is_some_and(|s| !s.is_empty()) {
-                return Err(Error(k));
-            }
+        if get("cert").is_some_and(|s| !s.is_empty()) {
+            return Err(Error("cert"));
         }
+        let tls_ciphers = get("tls-ciphers")
+            .or_else(|| get("ciphers"))
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                if s.bytes().all(|b| b.is_ascii_graphic() || b == b' ') {
+                    Ok(s.to_owned())
+                } else {
+                    Err(Error("tls-ciphers"))
+                }
+            })
+            .transpose()?;
         let port = |k| match get(k) {
             None | Some("-1") => Ok(None),
             Some(s) => s
@@ -82,7 +84,11 @@ impl ViewerFile {
             }
         }
         if tls.is_none()
-            && (all || !channels.is_empty() || get("host-subject").is_some() || get("ca").is_some())
+            && (all
+                || !channels.is_empty()
+                || get("host-subject").is_some()
+                || get("ca").is_some()
+                || get("ca-file").is_some())
         {
             return Err(Error("tls-port"));
         }
@@ -103,9 +109,15 @@ impl ViewerFile {
                 .to_owned();
             let security = if tls.is_some() {
                 let subject = get("host-subject");
-                if let Some(ca) = get("ca") {
-                    let pem = ca.replace("\\n", "\n");
-                    let roots = CertificateDer::pem_slice_iter(pem.as_bytes())
+                let ca_pem_bytes = if let Some(ca) = get("ca").filter(|s| !s.is_empty()) {
+                    Some(ca.replace("\\n", "\n").into_bytes())
+                } else if let Some(ca_file) = get("ca-file").filter(|s| !s.is_empty()) {
+                    Some(std::fs::read(ca_file).map_err(|_| Error("ca-file"))?)
+                } else {
+                    None
+                };
+                if let Some(pem_bytes) = ca_pem_bytes {
+                    let roots = CertificateDer::pem_slice_iter(&pem_bytes)
                         .map(|r| r.map(|v| v.to_vec()))
                         .collect::<Result<Vec<_>, _>>()
                         .map_err(|_| Error("ca"))?;
@@ -139,12 +151,23 @@ impl ViewerFile {
                 if plain.is_some() && !all && !channels.is_empty() {
                     return Err(Error("mixed proxy channels"));
                 }
-                let (proxy_host, proxy_port) = crate::proxmox::proxy_address(proxy)?;
+                let parsed = crate::proxmox::proxy_address(proxy)?;
+                let username = get("proxy-user")
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .or(parsed.username);
+                let password = get("proxy-password")
+                    .filter(|s| !s.is_empty())
+                    .map(HelperSecret::new)
+                    .or(parsed.password);
                 HelperEndpoint::HttpConnect {
-                    proxy_host,
-                    proxy_port,
+                    proxy_host: parsed.host,
+                    proxy_port: parsed.port,
                     target: HelperSecret::new(host.as_str()),
                     tls_port: tls.ok_or(Error("tls-port"))?,
+                    https: parsed.https,
+                    username,
+                    password,
                 }
             } else {
                 match (plain, tls) {
@@ -182,6 +205,8 @@ impl ViewerFile {
                     ..Default::default()
                 },
                 request_migration_tickets: false,
+                max_clipboard_bytes: None,
+                tls_ciphers,
             }
         };
         let hotkeys = [
@@ -252,5 +277,40 @@ mod tests {
                 .transport_security,
             Security::Plain
         ));
+
+        let ca_path = std::env::temp_dir().join(format!(
+            "oxide-spice-vv-ca-{}.pem",
+            std::process::id()
+        ));
+        std::fs::write(
+            &ca_path,
+            "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let auth_proxy_vv = format!(
+            "[virt-viewer]\ntype=spice\nhost=vm\ntls-port=5901\nproxy=https://alice:pw@proxy.example:8443\nca-file={}\ntls-ciphers=TLS_AES_256_GCM_SHA384:ECDHE-RSA-AES128-GCM-SHA256\n",
+            ca_path.display()
+        );
+        let parsed = ViewerFile::parse(&auth_proxy_vv).unwrap();
+        assert!(matches!(
+            &parsed.connect.endpoint,
+            HelperEndpoint::HttpConnect {
+                proxy_host,
+                proxy_port: 8443,
+                https: true,
+                username: Some(u),
+                password: Some(p),
+                ..
+            } if proxy_host == "proxy.example" && u == "alice" && p.expose() == "pw"
+        ));
+        assert!(matches!(
+            &parsed.connect.transport_security,
+            Security::Tls { root_certificates_der, .. } if root_certificates_der == &[vec![1, 2, 3]]
+        ));
+        assert_eq!(
+            parsed.connect.tls_ciphers.as_deref(),
+            Some("TLS_AES_256_GCM_SHA384:ECDHE-RSA-AES128-GCM-SHA256")
+        );
+        let _ = std::fs::remove_file(&ca_path);
     }
 }

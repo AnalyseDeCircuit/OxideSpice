@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
-"""Create a deterministic helper archive and its SHA-256 file."""
+"""Create a deterministic helper archive."""
 
 from __future__ import annotations
 
 import argparse
 import gzip
-import hashlib
 import shutil
 import tarfile
 import zipfile
 from pathlib import Path
 
 ARCHIVE_TIMESTAMP = (1980, 1, 1, 0, 0, 0)
-HASH_CHUNK_SIZE = 1024 * 1024
+COPY_CHUNK_SIZE = 1024 * 1024
 
 
 def entries(root: Path) -> list[Path]:
@@ -46,17 +45,9 @@ def write_zip(root: Path, output: Path) -> None:
             info.external_attr = (path.stat().st_mode & 0xFFFF) << 16
             if path.is_file():
                 with path.open("rb") as source, archive.open(info, "w") as destination:
-                    shutil.copyfileobj(source, destination, HASH_CHUNK_SIZE)
+                    shutil.copyfileobj(source, destination, COPY_CHUNK_SIZE)
             else:
                 archive.writestr(info, b"")
-
-
-def file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as source:
-        while chunk := source.read(HASH_CHUNK_SIZE):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def main() -> int:
@@ -70,10 +61,7 @@ def main() -> int:
         write_tar(arguments.directory, arguments.output)
     else:
         write_zip(arguments.directory, arguments.output)
-    digest = file_sha256(arguments.output)
-    checksum = arguments.output.with_suffix(arguments.output.suffix + ".sha256")
-    checksum.write_text(f"{digest}  {arguments.output.name}\n", encoding="utf-8")
-    print(checksum)
+    print(arguments.output)
     return 0
 
 

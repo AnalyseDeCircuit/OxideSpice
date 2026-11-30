@@ -2051,6 +2051,22 @@ struct Bounds {
     height: usize,
 }
 
+/// Caller-controlled image compression and video codec preferences for Display channels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayQualityPreferences {
+    pub image_compression: ImageCompression,
+    pub video_codecs: Vec<VideoCodec>,
+}
+
+impl Default for DisplayQualityPreferences {
+    fn default() -> Self {
+        Self {
+            image_compression: ImageCompression::Lz,
+            video_codecs: preferred_video_codecs(),
+        }
+    }
+}
+
 /// Immutable ownership and delivery paths for one Display task.
 pub(crate) struct DisplayTaskContext {
     pub connection_generation: u64,
@@ -2061,6 +2077,7 @@ pub(crate) struct DisplayTaskContext {
     pub image_decode_slots: Arc<Semaphore>,
     pub glz_window: Arc<GlzWindow>,
     pub progress: ProgressRegistry,
+    pub quality_preferences: watch::Receiver<DisplayQualityPreferences>,
     #[cfg(unix)]
     pub gl_frame_sender: mpsc::Sender<GlFrame>,
 }
@@ -2069,6 +2086,7 @@ pub(crate) struct DisplayTaskContext {
 pub(crate) async fn initialize_display_channel<S>(
     channel: &mut Channel<S>,
     cache_id: u8,
+    preferences: &DisplayQualityPreferences,
 ) -> Result<(), ClientError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -2083,19 +2101,35 @@ where
     channel
         .write_message(display_client::INIT, &display_init.encode())
         .await?;
+    send_display_quality_preferences(channel, preferences).await?;
+    Ok(())
+}
+
+async fn send_display_quality_preferences<S>(
+    channel: &mut Channel<S>,
+    preferences: &DisplayQualityPreferences,
+) -> Result<(), ClientError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     if channel.peer_supports(display_capability::PREFERRED_COMPRESSION) {
         channel
             .write_message(
                 display_client::PREFERRED_COMPRESSION,
-                &ImageCompression::Lz.encode(),
+                &preferences.image_compression.encode(),
             )
             .await?;
     }
     if channel.peer_supports(display_capability::PREFERRED_VIDEO_CODEC) {
+        let codecs = if preferences.video_codecs.is_empty() {
+            preferred_video_codecs()
+        } else {
+            preferences.video_codecs.clone()
+        };
         channel
             .write_message(
                 display_client::PREFERRED_VIDEO_CODEC,
-                &encode_preferred_video_codecs(&preferred_video_codecs())?,
+                &encode_preferred_video_codecs(&codecs)?,
             )
             .await?;
     }
@@ -2120,10 +2154,12 @@ where
         image_decode_slots,
         glz_window,
         progress,
+        mut quality_preferences,
         #[cfg(unix)]
         gl_frame_sender,
     } = context;
-    initialize_display_channel(&mut channel, display_channel_id).await?;
+    let initial_preferences = quality_preferences.borrow_and_update().clone();
+    initialize_display_channel(&mut channel, display_channel_id, &initial_preferences).await?;
 
     let mut control = ControlState::new();
     let mut surfaces: HashMap<u32, SurfaceHandle> = HashMap::new();
@@ -2153,6 +2189,13 @@ where
                     // A peer that closed first has already achieved the same transport cleanup.
                     let _ = channel.shutdown().await;
                     return Ok(());
+                }
+                continue;
+            }
+            changed = quality_preferences.changed() => {
+                if changed.is_ok() {
+                    let updated = quality_preferences.borrow_and_update().clone();
+                    send_display_quality_preferences(&mut channel, &updated).await?;
                 }
                 continue;
             }

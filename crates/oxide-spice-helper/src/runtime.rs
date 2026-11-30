@@ -87,6 +87,7 @@ struct SessionResources {
     port_channel_ids: Vec<u8>,
     #[cfg(feature = "usbredir")]
     usb_slots: HashMap<u8, crate::usbredir::Slot>,
+    virtual_cdrom_stops: HashMap<u8, tokio::sync::watch::Sender<bool>>,
     _usbredir_channels: Vec<UsbRedirChannel>,
     _smartcard_channels: Vec<SmartcardChannel>,
     _port_channels: Vec<oxide_spice_client::PortChannel>,
@@ -480,15 +481,12 @@ pub(crate) fn build_connect_options(
         sasl,
         subscriptions,
         request_migration_tickets,
+        max_clipboard_bytes,
+        tls_ciphers,
     } = options;
     if request_migration_tickets && !matches!(&endpoint, HelperEndpoint::HttpConnect { .. }) {
         return Err(HelperRuntimeError::Configuration(
             "migration tickets require an HTTP CONNECT endpoint".into(),
-        ));
-    }
-    if subscriptions.usbredir && !cfg!(feature = "usbredir") {
-        return Err(HelperRuntimeError::Configuration(
-            "USB redirection support is not compiled".to_owned(),
         ));
     }
     if subscriptions.smartcard && !cfg!(feature = "smartcard") {
@@ -498,6 +496,8 @@ pub(crate) fn build_connect_options(
     }
     use oxide_spice_client::ConnectionEndpoint;
     let enable_gl = matches!(&endpoint, HelperEndpoint::UnixScanout { .. });
+    let mut proxy_https = false;
+    let mut proxy_credentials = None;
     let endpoint = match endpoint {
         #[cfg(target_os = "linux")]
         HelperEndpoint::UnixScanout { path, .. } => ConnectionEndpoint::Unix { path },
@@ -523,12 +523,22 @@ pub(crate) fn build_connect_options(
             proxy_port,
             target,
             tls_port,
-        } => ConnectionEndpoint::HttpConnect {
-            proxy_host,
-            proxy_port,
-            target: TicketSecret::new(target.into_inner()),
-            tls_port,
-        },
+            https,
+            username,
+            password,
+        } => {
+            proxy_https = https;
+            if let Some(user) = username {
+                let pass = password.map(|s| s.into_inner()).unwrap_or_default();
+                proxy_credentials = Some(oxide_spice_client::ProxyCredentials::new(user, pass));
+            }
+            ConnectionEndpoint::HttpConnect {
+                proxy_host,
+                proxy_port,
+                target: TicketSecret::new(target.into_inner()),
+                tls_port,
+            }
+        }
         HelperEndpoint::Tcp { host, port } => ConnectionEndpoint::Tcp { host, port },
         #[cfg(unix)]
         HelperEndpoint::Unix { path } => ConnectionEndpoint::Unix { path },
@@ -541,6 +551,34 @@ pub(crate) fn build_connect_options(
     };
     let mut connect_options =
         ConnectOptions::for_endpoint(endpoint, TicketSecret::new(ticket.into_inner()));
+    connect_options.proxy_credentials = proxy_credentials;
+    if let Some(limit) = max_clipboard_bytes {
+        connect_options.max_clipboard_bytes = limit;
+    }
+    if proxy_https {
+        #[cfg(feature = "tls-ring")]
+        {
+            let native = rustls_native_certs::load_native_certs();
+            let mut roots = RootCertStore::empty();
+            roots.add_parsable_certificates(native.certs);
+            if roots.is_empty() {
+                return Err(HelperRuntimeError::Configuration(
+                    "no system CA certificates are available for HTTPS proxy".into(),
+                ));
+            }
+            connect_options.proxy_tls_config = Some(Arc::new(
+                ClientConfig::builder()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth(),
+            ));
+        }
+        #[cfg(not(feature = "tls-ring"))]
+        {
+            return Err(HelperRuntimeError::Configuration(
+                "HTTPS proxy requires TLS support in this helper build".into(),
+            ));
+        }
+    }
     connect_options.disabled_channels =
         Vec::<oxide_spice_helper_protocol::HelperSecureChannel>::from(subscriptions.disabled)
             .into_iter()
@@ -554,12 +592,20 @@ pub(crate) fn build_connect_options(
         smartcard: subscriptions.smartcard,
     };
     connect_options.transport_security = match transport_security {
-        HelperTransportSecurity::Plain => TransportSecurity::Plain,
+        HelperTransportSecurity::Plain => {
+            if tls_ciphers.is_some() {
+                return Err(HelperRuntimeError::Configuration(
+                    "tls-ciphers requires a TLS transport".into(),
+                ));
+            }
+            TransportSecurity::Plain
+        }
         #[cfg(feature = "tls-ring")]
         HelperTransportSecurity::SystemTls {
             server_name,
             host_subject,
         } => {
+            let provider = resolve_tls_provider(tls_ciphers.as_deref())?;
             let native = rustls_native_certs::load_native_certs();
             let mut roots = RootCertStore::empty();
             roots.add_parsable_certificates(native.certs);
@@ -569,11 +615,13 @@ pub(crate) fn build_connect_options(
                 ));
             }
             if let Some(subject) = host_subject {
-                TransportSecurity::tls_with_subject(roots, &subject)
+                TransportSecurity::tls_with_subject_and_provider(roots, &subject, provider)
                     .map_err(|e| HelperRuntimeError::Configuration(e.to_string()))?
             } else {
                 let config = Arc::new(
-                    ClientConfig::builder()
+                    ClientConfig::builder_with_provider(provider)
+                        .with_safe_default_protocol_versions()
+                        .map_err(|e| HelperRuntimeError::Configuration(e.to_string()))?
                         .with_root_certificates(roots)
                         .with_no_client_auth(),
                 );
@@ -590,15 +638,25 @@ pub(crate) fn build_connect_options(
         HelperTransportSecurity::TlsSubject {
             host_subject,
             root_certificates_der,
-        } => TransportSecurity::tls_with_subject(tls_roots(root_certificates_der)?, &host_subject)
-            .map_err(|error| HelperRuntimeError::Configuration(error.to_string()))?,
+        } => {
+            let provider = resolve_tls_provider(tls_ciphers.as_deref())?;
+            TransportSecurity::tls_with_subject_and_provider(
+                tls_roots(root_certificates_der)?,
+                &host_subject,
+                provider,
+            )
+            .map_err(|error| HelperRuntimeError::Configuration(error.to_string()))?
+        }
         #[cfg(feature = "tls-ring")]
         HelperTransportSecurity::Tls {
             server_name,
             root_certificates_der,
         } => {
+            let provider = resolve_tls_provider(tls_ciphers.as_deref())?;
             let config = Arc::new(
-                ClientConfig::builder()
+                ClientConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .map_err(|e| HelperRuntimeError::Configuration(e.to_string()))?
                     .with_root_certificates(tls_roots(root_certificates_der)?)
                     .with_no_client_auth(),
             );
@@ -612,6 +670,7 @@ pub(crate) fn build_connect_options(
         }
         #[cfg(not(feature = "tls-ring"))]
         _ => {
+            let _ = tls_ciphers;
             return Err(HelperRuntimeError::Configuration(
                 "TLS is disabled in this helper build".into(),
             ));
@@ -619,6 +678,93 @@ pub(crate) fn build_connect_options(
     };
     connect_options.sasl = sasl.map(build_sasl_options);
     Ok(connect_options)
+}
+
+#[cfg(feature = "tls-ring")]
+fn resolve_tls_provider(
+    tls_ciphers: Option<&str>,
+) -> Result<Arc<oxide_spice_client::tls::crypto::CryptoProvider>, HelperRuntimeError> {
+    use oxide_spice_client::tls::SupportedCipherSuite;
+    use oxide_spice_client::tls::crypto::ring::{self, cipher_suite};
+
+    let mut provider = ring::default_provider();
+    let Some(spec) = tls_ciphers else {
+        return Ok(Arc::new(provider));
+    };
+    let mut selected_tls12 = Vec::new();
+    for raw in spec.split(':') {
+        let token = raw.trim();
+        if token.is_empty() {
+            continue;
+        }
+        match token {
+            // OpenSSL `SSL_CTX_set_cipher_list` does not configure TLS 1.3 suites:
+            // TLS 1.3 names are skipped here and fail below if no TLS 1.2 suite matched.
+            "TLS_AES_256_GCM_SHA384"
+            | "TLS13_AES_256_GCM_SHA384"
+            | "TLS_AES_128_GCM_SHA256"
+            | "TLS13_AES_128_GCM_SHA256"
+            | "TLS_CHACHA20_POLY1305_SHA256"
+            | "TLS13_CHACHA20_POLY1305_SHA256" => {}
+            "ECDHE-ECDSA-AES256-GCM-SHA384" | "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384" => {
+                if !selected_tls12.contains(&cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384)
+                {
+                    selected_tls12.push(cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384);
+                }
+            }
+            "ECDHE-ECDSA-AES128-GCM-SHA256" | "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256" => {
+                if !selected_tls12.contains(&cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256)
+                {
+                    selected_tls12.push(cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256);
+                }
+            }
+            "ECDHE-ECDSA-CHACHA20-POLY1305" | "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256" => {
+                if !selected_tls12
+                    .contains(&cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256)
+                {
+                    selected_tls12
+                        .push(cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256);
+                }
+            }
+            "ECDHE-RSA-AES256-GCM-SHA384" | "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384" => {
+                if !selected_tls12.contains(&cipher_suite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384) {
+                    selected_tls12.push(cipher_suite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384);
+                }
+            }
+            "ECDHE-RSA-AES128-GCM-SHA256" | "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256" => {
+                if !selected_tls12.contains(&cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256) {
+                    selected_tls12.push(cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256);
+                }
+            }
+            "ECDHE-RSA-CHACHA20-POLY1305" | "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256" => {
+                if !selected_tls12
+                    .contains(&cipher_suite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256)
+                {
+                    selected_tls12.push(cipher_suite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256);
+                }
+            }
+            unsupported => {
+                return Err(HelperRuntimeError::Configuration(format!(
+                    "unsupported tls-ciphers entry: {unsupported}"
+                )));
+            }
+        }
+    }
+    if selected_tls12.is_empty() {
+        return Err(HelperRuntimeError::Configuration(
+            "tls-ciphers did not match any supported TLS 1.2 cipher suite".into(),
+        ));
+    }
+    // Always preserve the provider's original TLS 1.3 suites and order, and
+    // replace only the TLS 1.2 portion to match `SSL_CTX_set_cipher_list`.
+    let mut final_suites: Vec<SupportedCipherSuite> = provider
+        .cipher_suites
+        .into_iter()
+        .filter(|suite| matches!(suite, SupportedCipherSuite::Tls13(_)))
+        .collect();
+    final_suites.extend(selected_tls12);
+    provider.cipher_suites = final_suites;
+    Ok(Arc::new(provider))
 }
 
 #[cfg(feature = "tls-ring")]
@@ -715,6 +861,7 @@ fn take_session_resources(mut session: Session) -> SessionResources {
         port_channel_ids,
         #[cfg(feature = "usbredir")]
         usb_slots: HashMap::new(),
+        virtual_cdrom_stops: HashMap::new(),
         _usbredir_channels: usbredir_channels,
         _smartcard_channels: smartcard_channels,
         _port_channels: port_channels,
@@ -1343,6 +1490,70 @@ async fn handle_request(
                 Err("USB redirection support is disabled".into())
             }
         }
+        HelperRequest::StartVirtualCdrom { channel_id, path } => {
+            ensure_integration_task_capacity(resources).and_then(|()| {
+                let position = resources
+                    ._usbredir_channels
+                    .iter()
+                    .position(|channel| channel.channel_id() == channel_id)
+                    .ok_or_else(|| {
+                        "unknown or already active USB redirection channel id".to_owned()
+                    })?;
+                let channel = resources._usbredir_channels.swap_remove(position);
+                let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+                resources.virtual_cdrom_stops.insert(channel_id, stop_tx);
+                resources.integration_tasks.spawn(async move {
+                    let result = crate::usb_cdrom::run_virtual_cdrom(channel, path, stop_rx)
+                        .await
+                        .map_err(|error| error.to_string());
+                    IntegrationCompletion {
+                        context: format!("virtual CD-ROM channel {channel_id}"),
+                        result,
+                    }
+                });
+                Ok(())
+            })
+        }
+        HelperRequest::StopVirtualCdrom { channel_id } => {
+            if let Some(stop) = resources.virtual_cdrom_stops.remove(&channel_id) {
+                let _ = stop.send(true);
+                Ok(())
+            } else {
+                Err("USB channel has no active virtual CD-ROM".into())
+            }
+        }
+        HelperRequest::SetDisplayConfig { config } => {
+            let agent_config = oxide_spice_client::AgentDisplayConfig {
+                disable_wallpaper: config.disable_wallpaper,
+                disable_font_smooth: config.disable_font_smooth,
+                disable_animation: config.disable_animation,
+                color_depth: config.color_depth,
+            };
+            resources
+                .agent
+                .set_display_config(agent_config)
+                .await
+                .map_err(|error| error.to_string())
+        }
+        HelperRequest::SetDisplayQuality {
+            image_compression,
+            video_codecs,
+        } => {
+            let mut prefs = oxide_spice_client::DisplayQualityPreferences::default();
+            if let Some(compression) = image_compression {
+                prefs.image_compression = compression.into();
+            }
+            if let Some(codecs) = video_codecs {
+                prefs.video_codecs = codecs.into_iter().map(Into::into).collect();
+            }
+            resources.session.set_display_preferences(prefs);
+            Ok(())
+        }
+        HelperRequest::SetMaxClipboardBytes { bytes } => resources
+            .agent
+            .set_max_clipboard_bytes(bytes)
+            .await
+            .map_err(|error| error.to_string()),
         HelperRequest::StartSoftwareSmartcard {
             channel_id,
             database,
@@ -2592,9 +2803,7 @@ mod subscription_tests {
                 panic!("expected Connect")
             };
             let result = build_connect_options(options);
-            if (expected[2] && !cfg!(feature = "usbredir"))
-                || (expected[3] && !cfg!(feature = "smartcard"))
-            {
+            if expected[3] && !cfg!(feature = "smartcard") {
                 assert!(
                     matches!(result, Err(HelperRuntimeError::Configuration(_))),
                     "{fields}"
@@ -2695,5 +2904,45 @@ mod native_inventory_tests {
                 reason: "service unavailable".to_owned(),
             }
         );
+    }
+
+    #[cfg(feature = "tls-ring")]
+    #[test]
+    fn tls_ciphers_enforces_exact_suites_and_rejects_unsupported_policies() {
+        use oxide_spice_client::tls::SupportedCipherSuite;
+        use oxide_spice_client::tls::crypto::ring::{self, cipher_suite};
+
+        let default_tls13: Vec<_> = ring::default_provider()
+            .cipher_suites
+            .into_iter()
+            .filter(|suite| matches!(suite, SupportedCipherSuite::Tls13(_)))
+            .collect();
+        let mut expected = default_tls13.clone();
+        expected.push(cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256);
+
+        for spec in [
+            "ECDHE-RSA-AES128-GCM-SHA256",
+            "ECDHE-RSA-AES128-GCM-SHA256:TLS_AES_128_GCM_SHA256",
+        ] {
+            let provider = resolve_tls_provider(Some(spec))
+                .expect("TLS 1.2 cipher list should preserve provider's default TLS 1.3 suites");
+            assert_eq!(provider.cipher_suites, expected, "{spec}");
+        }
+
+        for unsupported in [
+            "TLS_AES_128_GCM_SHA256",
+            "DEFAULT",
+            "HIGH:!aNULL",
+            "DES-CBC3-SHA",
+            "",
+        ] {
+            assert!(
+                matches!(
+                    resolve_tls_provider(Some(unsupported)),
+                    Err(HelperRuntimeError::Configuration(_))
+                ),
+                "unsupported or non-TLS1.2 policy `{unsupported}` must fail loudly"
+            );
+        }
     }
 }

@@ -33,22 +33,49 @@ pub(crate) fn vv_fields(input: &str) -> Result<BTreeMap<&str, &str>, ProxmoxConf
     Ok(fields)
 }
 
-pub(crate) fn proxy_address(value: &str) -> Result<(String, u16), ProxmoxConfigError> {
+pub(crate) struct ParsedProxy {
+    pub host: String,
+    pub port: u16,
+    pub https: bool,
+    pub username: Option<String>,
+    pub password: Option<HelperSecret>,
+}
+
+pub(crate) fn proxy_address(value: &str) -> Result<ParsedProxy, ProxmoxConfigError> {
     let proxy: Uri = value.parse().map_err(|_| ProxmoxConfigError("proxy"))?;
     let authority = proxy.authority().ok_or(ProxmoxConfigError("proxy"))?;
-    if proxy.scheme_str() != Some("http")
-        || !matches!(proxy.path(), "" | "/")
-        || proxy.query().is_some()
-        || authority.as_str().contains('@')
-    {
+    let https = match proxy.scheme_str() {
+        Some("http") => false,
+        Some("https") => true,
+        _ => return Err(ProxmoxConfigError("proxy")),
+    };
+    if !matches!(proxy.path(), "" | "/") || proxy.query().is_some() {
         return Err(ProxmoxConfigError("proxy"));
     }
+    let auth_str = authority.as_str();
+    let (userinfo, hostport) = match auth_str.rsplit_once('@') {
+        Some((user_part, host_part)) => (Some(user_part), host_part),
+        None => (None, auth_str),
+    };
+    let (username, password) = match userinfo {
+        Some(raw) => {
+            if raw.is_empty() {
+                return Err(ProxmoxConfigError("proxy credentials"));
+            }
+            match raw.split_once(':') {
+                Some((u, p)) => (Some(u.to_owned()), Some(HelperSecret::new(p))),
+                None => (Some(raw.to_owned()), Some(HelperSecret::new(""))),
+            }
+        }
+        None => (None, None),
+    };
     let proxy_host = authority
         .host()
         .trim_start_matches('[')
         .trim_end_matches(']');
-    let proxy_port = match authority.as_str().strip_prefix(authority.host()) {
-        Some("") => 80,
+    let default_port = if https { 443 } else { 80 };
+    let proxy_port = match hostport.strip_prefix(authority.host()) {
+        Some("") => default_port,
         Some(s) => s
             .strip_prefix(':')
             .and_then(|s| s.parse::<u16>().ok())
@@ -59,7 +86,13 @@ pub(crate) fn proxy_address(value: &str) -> Result<(String, u16), ProxmoxConfigE
     if proxy_host.is_empty() {
         return Err(ProxmoxConfigError("proxy host"));
     }
-    Ok((proxy_host.to_owned(), proxy_port))
+    Ok(ParsedProxy {
+        host: proxy_host.to_owned(),
+        port: proxy_port,
+        https,
+        username,
+        password,
+    })
 }
 impl HelperConnectOptions {
     /// Reads the SPICE connection fields emitted by Proxmox. File lifetime belongs to the caller.
@@ -75,7 +108,7 @@ impl HelperConnectOptions {
         if field("type")? != "spice" {
             return Err(ProxmoxConfigError("type"));
         }
-        let (proxy_host, proxy_port) = proxy_address(field("proxy")?)?;
+        let proxy = proxy_address(field("proxy")?)?;
         let tls_port = field("tls-port")?
             .parse::<u16>()
             .ok()
@@ -91,10 +124,13 @@ impl HelperConnectOptions {
         }
         Ok(Self {
             endpoint: HelperEndpoint::HttpConnect {
-                proxy_host,
-                proxy_port,
+                proxy_host: proxy.host,
+                proxy_port: proxy.port,
                 target: HelperSecret::new(field("host")?),
                 tls_port,
+                https: proxy.https,
+                username: proxy.username,
+                password: proxy.password,
             },
             transport_security: HelperTransportSecurity::TlsSubject {
                 host_subject: field("host-subject")?.to_owned(),
@@ -104,6 +140,8 @@ impl HelperConnectOptions {
             sasl: None,
             request_migration_tickets: false,
             subscriptions: Default::default(),
+            max_clipboard_bytes: None,
+            tls_ciphers: None,
         })
     }
 }
@@ -126,7 +164,7 @@ mod tests {
         let file = "[virt-viewer]\ntype=spice\nproxy=http://[::1]:3128\nhost=pvespiceproxy:test::route\ntls-port=61001\nport=-1\nhost-subject=O=Cluster,CN=node1\nca=-----BEGIN CERTIFICATE-----\\nAQID\\n-----END CERTIFICATE-----\\n\npassword=guest-ticket\ndelete-this-file=1\n";
         let options = HelperConnectOptions::from_proxmox_vv(file).unwrap();
         assert!(
-            matches!(&options.endpoint,HelperEndpoint::HttpConnect{proxy_host,proxy_port:3128,tls_port:61001,target} if proxy_host=="::1" && target.expose()=="pvespiceproxy:test::route")
+            matches!(&options.endpoint,HelperEndpoint::HttpConnect{proxy_host,proxy_port:3128,tls_port:61001,target,https:false,username:None,password:None} if proxy_host=="::1" && target.expose()=="pvespiceproxy:test::route")
         );
         assert!(
             matches!(&options.transport_security,HelperTransportSecurity::TlsSubject{host_subject,root_certificates_der} if host_subject=="O=Cluster,CN=node1" && root_certificates_der==&[vec![1,2,3]])

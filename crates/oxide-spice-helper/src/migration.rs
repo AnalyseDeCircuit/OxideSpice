@@ -60,6 +60,8 @@ impl TicketBroker {
             request_migration_tickets: false,
             sasl: None,
             subscriptions: Default::default(),
+            max_clipboard_bytes: None,
+            tls_ciphers: None,
         })
         .map_err(|_| "invalid migration target TLS configuration")?;
         let ConnectionEndpoint::HttpConnect {

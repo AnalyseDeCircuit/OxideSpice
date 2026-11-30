@@ -29,12 +29,12 @@ use reader::FrameReader;
 pub(crate) const DEFAULT_MAX_MESSAGE_BODY: usize = 16 * 1024 * 1024;
 
 /// A sendable asynchronous stream kept independent of the selected transport security.
-pub(crate) trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
+pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
 
 impl<T> AsyncStream for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
 
-/// Type-erased stream that lets one supervisor own plain and TLS channel tasks uniformly.
-pub(crate) type BoxedStream = Pin<Box<dyn AsyncStream>>;
+/// Type-erased stream that lets one supervisor own plain, TLS, and custom channel tasks uniformly.
+pub type BoxedStream = Pin<Box<dyn AsyncStream>>;
 
 /// Stable identity used by cross-channel serial barriers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

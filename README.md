@@ -167,9 +167,10 @@ dispatched branch builds remain unsigned temporary candidates.
 
 Permanent releases use an existing `v<workspace-version>` tag that points to a commit contained in
 `main`. Dispatch `Full helper artifacts` with that tag selected as the workflow ref. The workflow
-rebuilds all six targets from the tagged commit, signs every SHA-256 file in the protected
-`helper-signing` environment, validates the complete asset and metadata contract, and creates a
-GitHub Release without replacing an existing release or asset. The workflow never creates tags.
+rebuilds all six targets from the tagged commit, generates a single `SHA256SUMS` manifest and signs
+it with Minisign (binding the release tag in the trusted comment) in the protected `helper-signing`
+environment, validates the complete asset and metadata contract, and creates a GitHub Release
+without replacing an existing release or asset. The workflow never creates tags.
 
 Release signing requires the following repository settings:
 

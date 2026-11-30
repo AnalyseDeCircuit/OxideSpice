@@ -13,8 +13,24 @@ impl TransportSecurity {
         roots: tls::RootCertStore,
         expected: &str,
     ) -> Result<Self, ClientError> {
-        let verifier = SubjectVerifier::new(roots, expected)?;
-        let mut config = tls::ClientConfig::builder()
+        Self::tls_with_subject_and_provider(
+            roots,
+            expected,
+            Arc::new(tls::crypto::ring::default_provider()),
+        )
+    }
+
+    /// Authenticate a TLS endpoint by trusted CA and complete certificate subject
+    /// using a caller-supplied rustls crypto provider (for explicit cipher-suite policies).
+    pub fn tls_with_subject_and_provider(
+        roots: tls::RootCertStore,
+        expected: &str,
+        provider: Arc<tls::crypto::CryptoProvider>,
+    ) -> Result<Self, ClientError> {
+        let verifier = SubjectVerifier::new_with_provider(roots, expected, provider.clone())?;
+        let mut config = tls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|_| ClientError::Configuration("invalid TLS protocol versions"))?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(verifier))
             .with_no_client_auth();
@@ -35,7 +51,20 @@ pub(crate) struct SubjectVerifier {
 }
 
 impl SubjectVerifier {
+    #[cfg(test)]
     pub(crate) fn new(roots: tls::RootCertStore, expected: &str) -> Result<Self, ClientError> {
+        Self::new_with_provider(
+            roots,
+            expected,
+            Arc::new(tls::crypto::ring::default_provider()),
+        )
+    }
+
+    pub(crate) fn new_with_provider(
+        roots: tls::RootCertStore,
+        expected: &str,
+        provider: Arc<tls::crypto::CryptoProvider>,
+    ) -> Result<Self, ClientError> {
         let subject = expected
             .parse::<Name>()
             .map_err(|_| ClientError::Configuration("invalid TLS host-subject"))?;
@@ -45,9 +74,12 @@ impl SubjectVerifier {
         if subject.is_empty() {
             return Err(ClientError::Configuration("empty TLS host-subject"));
         }
-        let signatures = tls::client::WebPkiServerVerifier::builder(Arc::new(roots.clone()))
-            .build()
-            .map_err(|_| ClientError::Configuration("invalid TLS trust anchors"))?;
+        let signatures = tls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots.clone()),
+            provider,
+        )
+        .build()
+        .map_err(|_| ClientError::Configuration("invalid TLS trust anchors"))?;
         Ok(Self {
             roots,
             subject,

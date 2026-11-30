@@ -32,8 +32,9 @@ use crate::channel::{
 };
 use crate::cursor::{CursorEvents, CursorState, cursor_events, run_cursor};
 use crate::display::{
-    DisplaySender, DisplayTaskContext, FrameEvent, FrameReceiver, display_updates, glz_window,
-    image_decode_slots, initialize_display_channel, next_frame, run_display, surface_budget,
+    DisplayQualityPreferences, DisplaySender, DisplayTaskContext, FrameEvent, FrameReceiver,
+    display_updates, glz_window, image_decode_slots, initialize_display_channel, next_frame,
+    run_display, surface_budget,
 };
 use crate::display::{DisplayTopology, DisplayTopologyEvents, topology_events};
 #[cfg(unix)]
@@ -137,6 +138,7 @@ struct SupervisorSignals {
     image_decode_slots: Arc<Semaphore>,
     glz_window: Arc<crate::display::GlzWindow>,
     agent_paths: AgentTaskPaths,
+    quality_preferences: watch::Receiver<DisplayQualityPreferences>,
     #[cfg(unix)]
     gl_frame_sender: mpsc::Sender<crate::display::GlFrame>,
     migration_manager: MigrationManager,
@@ -456,7 +458,9 @@ impl MigrationManager {
         connection_id: u32,
         spec: &MigrationChannelSpec,
     ) -> Result<Channel<BoxedStream>, ClientError> {
-        let transport = connect_transport(options, spec.identity.channel_type).await?;
+        let transport =
+            connect_transport(options, spec.identity.channel_type, spec.identity.channel_id)
+                .await?;
         let mut channel = timeout(
             options.handshake_timeout,
             link_connected_transport(
@@ -478,7 +482,12 @@ impl MigrationManager {
         match &spec.initialization {
             MigrationChannelInitialization::None => {}
             MigrationChannelInitialization::Display => {
-                initialize_display_channel(&mut channel, spec.identity.channel_id).await?;
+                initialize_display_channel(
+                    &mut channel,
+                    spec.identity.channel_id,
+                    &options.display_preferences,
+                )
+                .await?;
             }
             MigrationChannelInitialization::Record(clock) => {
                 initialize_record_channel(&mut channel, clock).await?;
@@ -573,8 +582,72 @@ impl fmt::Debug for TicketSecret {
     }
 }
 
+/// Caller-supplied stream factory for taking over pre-connected sockets or custom tunnels
+/// (equivalent to `spice_session_open_fd` / per-channel socket injection).
+pub trait ChannelConnector: Send + Sync {
+    fn connect_channel(
+        &self,
+        channel_type: ChannelType,
+        channel_id: u8,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = std::io::Result<BoxedStream>> + Send + '_>,
+    >;
+}
+
+/// Queue-backed [`ChannelConnector`] that yields caller-owned pre-connected streams in order.
+pub struct PreconnectedChannelConnector {
+    streams: std::sync::Mutex<std::collections::VecDeque<BoxedStream>>,
+}
+
+impl PreconnectedChannelConnector {
+    /// Creates a connector from an ordered list of pre-connected async streams.
+    pub fn new(streams: impl IntoIterator<Item = BoxedStream>) -> Self {
+        Self {
+            streams: std::sync::Mutex::new(streams.into_iter().collect()),
+        }
+    }
+
+    /// Creates a connector from a single already-connected TCP stream (for Main-only or tests).
+    pub fn from_tcp_stream(stream: TcpStream) -> Self {
+        Self::new([Box::pin(stream) as BoxedStream])
+    }
+
+    /// Adopts an already-connected Unix stream file descriptor (equivalent to `spice_session_open_fd`).
+    #[cfg(unix)]
+    pub fn from_unix_fd(fd: std::os::unix::io::OwnedFd) -> std::io::Result<Self> {
+        let std_stream = std::os::unix::net::UnixStream::from(fd);
+        std_stream.set_nonblocking(true)?;
+        let tokio_stream = UnixStream::from_std(std_stream)?;
+        Ok(Self::new([Box::pin(tokio_stream) as BoxedStream]))
+    }
+}
+
+impl ChannelConnector for PreconnectedChannelConnector {
+    fn connect_channel(
+        &self,
+        _channel_type: ChannelType,
+        _channel_id: u8,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = std::io::Result<BoxedStream>> + Send + '_>,
+    > {
+        let next = self
+            .streams
+            .lock()
+            .ok()
+            .and_then(|mut queue| queue.pop_front());
+        Box::pin(async move {
+            next.ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotConnected,
+                    "no pre-connected stream available for SPICE channel",
+                )
+            })
+        })
+    }
+}
+
 /// Network address used for every independently linked SPICE channel.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum ConnectionEndpoint {
     /// Listed channel families use the TLS port; all others use the plain port.
     ChannelPorts {
@@ -597,6 +670,47 @@ pub enum ConnectionEndpoint {
     Unix {
         path: PathBuf,
     },
+    /// Caller-owned transport factory for pre-connected sockets or custom tunnels.
+    Custom(Arc<dyn ChannelConnector>),
+}
+
+impl fmt::Debug for ConnectionEndpoint {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ChannelPorts {
+                host,
+                port,
+                tls_port,
+                secure_channels,
+            } => formatter
+                .debug_struct("ChannelPorts")
+                .field("host", host)
+                .field("port", port)
+                .field("tls_port", tls_port)
+                .field("secure_channels", secure_channels)
+                .finish(),
+            Self::HttpConnect {
+                proxy_host,
+                proxy_port,
+                target,
+                tls_port,
+            } => formatter
+                .debug_struct("HttpConnect")
+                .field("proxy_host", proxy_host)
+                .field("proxy_port", proxy_port)
+                .field("target", target)
+                .field("tls_port", tls_port)
+                .finish(),
+            Self::Tcp { host, port } => formatter
+                .debug_struct("Tcp")
+                .field("host", host)
+                .field("port", port)
+                .finish(),
+            #[cfg(unix)]
+            Self::Unix { path } => formatter.debug_struct("Unix").field("path", path).finish(),
+            Self::Custom(_) => formatter.write_str("Custom(<ChannelConnector>)"),
+        }
+    }
 }
 
 /// Inputs for one SPICE session attempt.
@@ -608,6 +722,11 @@ pub struct ConnectOptions {
     pub endpoint: ConnectionEndpoint,
     pub ticket: TicketSecret,
     pub transport_security: TransportSecurity,
+    /// Optional Basic credentials sent in `Proxy-Authorization` for `HttpConnect`.
+    pub proxy_credentials: Option<crate::proxy::ProxyCredentials>,
+    /// Optional TLS configuration for connecting to an `https://` CONNECT proxy.
+    #[cfg(feature = "tls-ring")]
+    pub proxy_tls_config: Option<Arc<tokio_rustls::rustls::ClientConfig>>,
     #[cfg(feature = "tls-ring")]
     pub migration_tls_policy: Option<Arc<dyn MigrationTlsPolicy>>,
     #[cfg(feature = "tls-ring")]
@@ -616,6 +735,8 @@ pub struct ConnectOptions {
     pub connect_timeout: Duration,
     pub handshake_timeout: Duration,
     pub maximum_message_body: usize,
+    pub max_clipboard_bytes: usize,
+    pub display_preferences: DisplayQualityPreferences,
     pub maximum_display_channels: usize,
     pub maximum_playback_channels: usize,
     pub maximum_record_channels: usize,
@@ -644,6 +765,9 @@ impl ConnectOptions {
             endpoint,
             ticket,
             transport_security: TransportSecurity::Plain,
+            proxy_credentials: None,
+            #[cfg(feature = "tls-ring")]
+            proxy_tls_config: None,
             #[cfg(feature = "tls-ring")]
             migration_tls_policy: None,
             #[cfg(feature = "tls-ring")]
@@ -652,6 +776,8 @@ impl ConnectOptions {
             connect_timeout: Duration::from_secs(10),
             handshake_timeout: Duration::from_secs(10),
             maximum_message_body: DEFAULT_MAX_MESSAGE_BODY,
+            max_clipboard_bytes: crate::agent::MAX_CLIPBOARD_BYTES,
+            display_preferences: DisplayQualityPreferences::default(),
             maximum_display_channels: DEFAULT_MAX_DISPLAY_CHANNELS,
             maximum_playback_channels: DEFAULT_MAX_PLAYBACK_CHANNELS,
             maximum_record_channels: DEFAULT_MAX_RECORD_CHANNELS,
@@ -797,6 +923,7 @@ pub struct Session {
     mouse_mode_receiver: watch::Receiver<MouseMode>,
     server_identity: watch::Receiver<ServerIdentity>,
     state_receiver: watch::Receiver<SessionState>,
+    quality_preferences_sender: watch::Sender<DisplayQualityPreferences>,
     cancel_sender: watch::Sender<bool>,
     supervisor: Option<JoinHandle<Result<(), ClientError>>>,
     #[cfg(unix)]
@@ -829,7 +956,7 @@ impl Session {
         }
         let common_capabilities = CapabilitySet::from_bits(common_capability_bits)?;
 
-        let main_transport = connect_transport(&options, ChannelType::Main).await?;
+        let main_transport = connect_transport(&options, ChannelType::Main, 0).await?;
         let main_channel = timeout(
             options.handshake_timeout,
             link_connected_transport(
@@ -1168,7 +1295,10 @@ impl Session {
         }
 
         let connection_generation = INITIAL_CONNECTION_GENERATION;
-        let (agent, agent_events, agent_task_paths) = agent_paths(connection_generation);
+        let (agent, agent_events, agent_task_paths) =
+            agent_paths(connection_generation, options.max_clipboard_bytes);
+        let (quality_preferences_sender, quality_preferences_receiver) =
+            watch::channel(options.display_preferences.clone());
         let (cancel_sender, cancel_receiver) = watch::channel(false);
         let (frame_sender, frame_receiver) = display_updates();
         #[cfg(unix)]
@@ -1304,6 +1434,7 @@ impl Session {
                 image_decode_slots: image_decode_slots(),
                 glz_window: glz_window(),
                 agent_paths: agent_task_paths,
+                quality_preferences: quality_preferences_receiver,
                 #[cfg(unix)]
                 gl_frame_sender,
                 migration_manager,
@@ -1330,6 +1461,7 @@ impl Session {
             mouse_mode_receiver,
             server_identity,
             state_receiver,
+            quality_preferences_sender,
             cancel_sender,
             supervisor: Some(supervisor),
             #[cfg(unix)]
@@ -1355,6 +1487,11 @@ impl Session {
     /// Returns the dynamic guest Agent handle even when the Agent is currently disconnected.
     pub fn agent(&self) -> AgentHandle {
         self.agent.clone()
+    }
+
+    /// Updates image compression and video codec preferences across all live Display channels.
+    pub fn set_display_preferences(&self, preferences: DisplayQualityPreferences) {
+        self.quality_preferences_sender.send_replace(preferences);
     }
 
     /// Transfers ownership of the reliable Agent event stream once.
@@ -1495,12 +1632,24 @@ fn channel_security(options: &ConnectOptions, channel: ChannelType) -> &Transpor
 async fn connect_transport(
     options: &ConnectOptions,
     channel: ChannelType,
+    channel_id: u8,
 ) -> Result<ConnectedTransport, ClientError> {
-    match &options.endpoint {
+    let raw_stream: BoxedStream = match &options.endpoint {
+        ConnectionEndpoint::Custom(connector) => timeout(
+            options.connect_timeout,
+            connector.connect_channel(channel, channel_id),
+        )
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "SPICE custom transport connection timed out",
+            )
+        })??,
         endpoint @ (ConnectionEndpoint::Tcp { .. }
         | ConnectionEndpoint::HttpConnect { .. }
         | ConnectionEndpoint::ChannelPorts { .. }) => {
-            let stream = timeout(options.connect_timeout, async {
+            timeout(options.connect_timeout, async {
                 match endpoint {
                     ConnectionEndpoint::ChannelPorts {
                         host,
@@ -1513,10 +1662,12 @@ async fn connect_transport(
                         } else {
                             *port
                         };
-                        TcpStream::connect((host.as_str(), port)).await
+                        let stream = TcpStream::connect((host.as_str(), port)).await?;
+                        Ok::<BoxedStream, ClientError>(Box::pin(stream))
                     }
                     ConnectionEndpoint::Tcp { host, port } => {
-                        TcpStream::connect((host.as_str(), *port)).await
+                        let stream = TcpStream::connect((host.as_str(), *port)).await?;
+                        Ok::<BoxedStream, ClientError>(Box::pin(stream))
                     }
                     ConnectionEndpoint::HttpConnect {
                         proxy_host,
@@ -1524,13 +1675,41 @@ async fn connect_transport(
                         target,
                         tls_port,
                     } => {
-                        let mut stream =
+                        let stream =
                             TcpStream::connect((proxy_host.as_str(), *proxy_port)).await?;
-                        crate::proxy::connect(&mut stream, target.expose(), *tls_port).await?;
-                        Ok(stream)
+                        #[cfg(feature = "tls-ring")]
+                        let mut proxy_stream: BoxedStream =
+                            if let Some(proxy_tls) = &options.proxy_tls_config {
+                                let server_name =
+                                    tokio_rustls::rustls::pki_types::ServerName::try_from(
+                                        proxy_host.clone(),
+                                    )
+                                    .map_err(|_| {
+                                        ClientError::Configuration("invalid HTTPS proxy host")
+                                    })?;
+                                let connector = tokio_rustls::TlsConnector::from(proxy_tls.clone());
+                                let tls_stream = connector
+                                    .connect(server_name, stream)
+                                    .await
+                                    .map_err(|error| ClientError::Tls(error.to_string()))?;
+                                Box::pin(tls_stream)
+                            } else {
+                                Box::pin(stream)
+                            };
+                        #[cfg(not(feature = "tls-ring"))]
+                        let mut proxy_stream: BoxedStream = Box::pin(stream);
+                        crate::proxy::connect(
+                            &mut proxy_stream,
+                            target.expose(),
+                            *tls_port,
+                            options.proxy_credentials.as_ref(),
+                        )
+                        .await?;
+                        Ok(proxy_stream)
                     }
                     #[cfg(unix)]
                     ConnectionEndpoint::Unix { .. } => unreachable!(),
+                    ConnectionEndpoint::Custom(_) => unreachable!(),
                 }
             })
             .await
@@ -1539,41 +1718,7 @@ async fn connect_transport(
                     std::io::ErrorKind::TimedOut,
                     "SPICE TCP connection timed out",
                 )
-            })??;
-            match channel_security(options, channel) {
-                TransportSecurity::Plain => Ok(ConnectedTransport {
-                    stream: Box::pin(stream),
-                    #[cfg(unix)]
-                    received_file_descriptors: None,
-                }),
-                #[cfg(feature = "tls-ring")]
-                TransportSecurity::Tls {
-                    server_name,
-                    client_config,
-                } => {
-                    let server_name =
-                        tokio_rustls::rustls::pki_types::ServerName::try_from(server_name.clone())
-                            .map_err(|_| ClientError::Configuration("invalid TLS server name"))?;
-                    let connector = tokio_rustls::TlsConnector::from(client_config.clone());
-                    let tls_stream = timeout(
-                        options.connect_timeout,
-                        connector.connect(server_name, stream),
-                    )
-                    .await
-                    .map_err(|_| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            "SPICE TLS handshake timed out",
-                        )
-                    })?
-                    .map_err(|error| ClientError::Tls(error.to_string()))?;
-                    Ok(ConnectedTransport {
-                        stream: Box::pin(tls_stream),
-                        #[cfg(unix)]
-                        received_file_descriptors: None,
-                    })
-                }
-            }
+            })??
         }
         #[cfg(unix)]
         ConnectionEndpoint::Unix { path } => {
@@ -1591,9 +1736,44 @@ async fn connect_transport(
                     )
                 })??;
             let (stream, received_file_descriptors) = UnixFdStream::new(stream);
-            Ok(ConnectedTransport {
+            return Ok(ConnectedTransport {
                 stream: Box::pin(stream),
                 received_file_descriptors: Some(received_file_descriptors),
+            });
+        }
+    };
+
+    match channel_security(options, channel) {
+        TransportSecurity::Plain => Ok(ConnectedTransport {
+            stream: raw_stream,
+            #[cfg(unix)]
+            received_file_descriptors: None,
+        }),
+        #[cfg(feature = "tls-ring")]
+        TransportSecurity::Tls {
+            server_name,
+            client_config,
+        } => {
+            let server_name =
+                tokio_rustls::rustls::pki_types::ServerName::try_from(server_name.clone())
+                    .map_err(|_| ClientError::Configuration("invalid TLS server name"))?;
+            let connector = tokio_rustls::TlsConnector::from(client_config.clone());
+            let tls_stream = timeout(
+                options.connect_timeout,
+                connector.connect(server_name, raw_stream),
+            )
+            .await
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "SPICE TLS handshake timed out",
+                )
+            })?
+            .map_err(|error| ClientError::Tls(error.to_string()))?;
+            Ok(ConnectedTransport {
+                stream: Box::pin(tls_stream),
+                #[cfg(unix)]
+                received_file_descriptors: None,
             })
         }
     }
@@ -1623,7 +1803,8 @@ async fn link_child_channel(
     common_capabilities: CapabilitySet,
     channel_capabilities: CapabilitySet,
 ) -> Result<Channel<BoxedStream>, ClientError> {
-    let transport = connect_transport(options, channel_id.channel_type).await?;
+    let transport =
+        connect_transport(options, channel_id.channel_type, channel_id.channel_id).await?;
     link_connected_transport(
         transport,
         LinkParameters {
@@ -1892,6 +2073,7 @@ fn validate_options(options: &ConnectOptions) -> Result<(), ClientError> {
                 ));
             }
         }
+        ConnectionEndpoint::Custom(_) => {}
     }
     if let Some(sasl) = options.sasl.as_ref() {
         sasl.validate()?;
@@ -2166,6 +2348,7 @@ async fn supervise_channels(
         image_decode_slots,
         glz_window,
         agent_paths,
+        quality_preferences,
         migration_manager,
         #[cfg(unix)]
         gl_frame_sender,
@@ -2279,6 +2462,7 @@ async fn supervise_channels(
                 image_decode_slots: image_decode_slots.clone(),
                 glz_window: glz_window.clone(),
                 progress: progress.clone(),
+                quality_preferences: quality_preferences.clone(),
                 #[cfg(unix)]
                 gl_frame_sender: gl_frame_sender.clone(),
             },

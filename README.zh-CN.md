@@ -160,9 +160,9 @@ macOS 使用相对运行时路径，Windows DLL 与可执行文件放在同一�
 
 永久发布必须使用已经存在的 `v<workspace-version>` 标签，且标签提交必须包含在 `main`
 中。运行 `Full helper artifacts` 时，需要选择该标签作为工作流引用。工作流会从标签提交
-重新构建六个目标，在受保护的 `helper-signing` environment 中签署每个 SHA-256 文件，
-校验完整资产集合和元数据契约，然后创建 GitHub Release；已经存在的 Release 或同名资产
-不会被覆盖。工作流不会创建标签。
+重新构建六个目标，在受保护的 `helper-signing` environment 中生成统一的 `SHA256SUMS`
+清单并用 Minisign 签名（在受信任注释中绑定发布标签），校验完整资产集合和元数据契约，
+然后创建 GitHub Release；已经存在的 Release 或同名资产不会被覆盖。工作流不会创建标签。
 
 发布签名需要配置以下仓库设置：
 

@@ -8,6 +8,7 @@ mod runtime;
 #[cfg(feature = "smartcard")]
 mod smartcard;
 mod stdio;
+pub mod usb_cdrom;
 #[cfg(feature = "usbredir")]
 mod usbredir;
 #[cfg(feature = "webdav")]
@@ -20,6 +21,7 @@ pub use smartcard::{
     run_smartcard_redirection,
 };
 pub use stdio::{HelperProcessError, run_in_process, run_stdio};
+pub use usb_cdrom::{CDROM_SECTOR_BYTES, VirtualCdromError, run_virtual_cdrom};
 #[cfg(feature = "usbredir")]
 pub use usbredir::{UsbDeviceIdentity, UsbRedirectionError, list_usb_devices, run_usb_redirection};
 #[cfg(feature = "webdav")]
