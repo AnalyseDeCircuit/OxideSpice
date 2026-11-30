@@ -5,11 +5,71 @@ use std::io;
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::time::Duration;
 
+use crate::event_writer::EventSender;
 use oxide_spice_client::{UsbRedirChannel, UsbRedirSendError};
-use tokio::sync::mpsc;
+use oxide_spice_helper_protocol::{HelperErrorCategory, HelperEvent, UsbFilter};
+use tokio::sync::{mpsc, watch};
 use usbredirhost::rusb::{Context, UsbContext};
 use usbredirhost::{Device, DeviceHandler, LogLevel};
 
+#[derive(Clone)]
+pub(crate) struct Slot {
+    state: watch::Sender<Option<(UsbDeviceIdentity, Option<UsbFilter>)>>,
+    events: Option<EventSender>,
+}
+impl Slot {
+    pub fn new(
+        device: UsbDeviceIdentity,
+        filter: Option<UsbFilter>,
+        events: Option<EventSender>,
+    ) -> Self {
+        Self {
+            state: watch::Sender::new(Some((device, filter))),
+            events,
+        }
+    }
+    pub fn device(&self) -> Option<UsbDeviceIdentity> {
+        self.state.borrow().as_ref().map(|(d, _)| *d)
+    }
+    pub fn attach(&self, d: UsbDeviceIdentity, f: Option<UsbFilter>) -> bool {
+        self.state.send_if_modified(|s| {
+            if s.is_some() {
+                false
+            } else {
+                *s = Some((d, f));
+                true
+            }
+        })
+    }
+    pub fn remove(&self, d: UsbDeviceIdentity) {
+        self.state.send_if_modified(|s| {
+            if s.as_ref().is_some_and(|(selected, _)| *selected == d) {
+                *s = None;
+                true
+            } else {
+                false
+            }
+        });
+    }
+    fn failed(
+        &self,
+        id: UsbDeviceIdentity,
+        e: UsbRedirectionError,
+    ) -> Result<(), UsbRedirectionError> {
+        self.remove(id);
+        let Some(tx) = &self.events else {
+            return Err(e);
+        };
+        tx.send_control(HelperEvent::Error {
+            category: HelperErrorCategory::Internal,
+            message: format!("USB device {}:{}: {e}", id.bus_number, id.device_address),
+        })
+        .map_err(|_| UsbRedirectionError::WorkerTerminated)
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod acl;
 const NATIVE_QUEUE_CAPACITY: usize = 16;
 const LIBUSB_EVENT_INTERVAL: Duration = Duration::from_millis(5);
 
@@ -27,6 +87,9 @@ pub struct UsbDeviceIdentity {
 pub enum UsbRedirectionError {
     #[error("libusb failed: {0}")]
     LibUsb(#[from] usbredirhost::rusb::Error),
+    #[cfg(target_os = "linux")]
+    #[error("USB device authorization failed: {0}")]
+    Authorization(#[from] std::io::Error),
     #[error("selected USB device is no longer present")]
     DeviceNotFound,
     #[error("usbredirhost failed: {0}")]
@@ -41,30 +104,89 @@ pub enum UsbRedirectionError {
 
 /// Lists currently visible USB devices without opening or claiming them.
 pub fn list_usb_devices() -> Result<Vec<UsbDeviceIdentity>, UsbRedirectionError> {
-    let context = Context::new()?;
+    Ok(inventory(None)?.into_iter().map(|(d, _)| d).collect())
+}
+
+pub(crate) fn inventory(
+    filter: Option<&oxide_spice_helper_protocol::UsbFilter>,
+) -> Result<Vec<(UsbDeviceIdentity, bool)>, UsbRedirectionError> {
+    let context = usb_context()?;
     let devices = context.devices()?;
     let mut identities = Vec::with_capacity(devices.len());
     for device in devices.iter() {
         let descriptor = device.device_descriptor()?;
-        identities.push(UsbDeviceIdentity {
-            bus_number: device.bus_number(),
-            device_address: device.address(),
-            vendor_id: descriptor.vendor_id(),
-            product_id: descriptor.product_id(),
-        });
+        let eligible = filter.is_some_and(|f| allowed(&device, &descriptor, f));
+        identities.push((
+            UsbDeviceIdentity {
+                bus_number: device.bus_number(),
+                device_address: device.address(),
+                vendor_id: descriptor.vendor_id(),
+                product_id: descriptor.product_id(),
+            },
+            eligible,
+        ));
     }
     Ok(identities)
 }
 
+fn usb_context() -> Result<Context, UsbRedirectionError> {
+    #[cfg(windows)]
+    if std::env::var_os("OXIDE_SPICE_USB_BACKEND").as_deref() == Some(std::ffi::OsStr::new("usbdk"))
+    {
+        return Ok(Context::with_options(&[
+            usbredirhost::rusb::UsbOption::use_usbdk(),
+        ])?);
+    }
+    Ok(Context::new()?)
+}
+
 /// Runs one physical USB device until the SPICE channel closes or native processing fails.
 pub async fn run_usb_redirection(
-    mut channel: UsbRedirChannel,
+    channel: UsbRedirChannel,
     identity: UsbDeviceIdentity,
+) -> Result<(), UsbRedirectionError> {
+    run_slot(channel, Slot::new(identity, None, None)).await
+}
+
+fn allowed(
+    device: &usbredirhost::rusb::Device<Context>,
+    d: &usbredirhost::rusb::DeviceDescriptor,
+    filter: &oxide_spice_helper_protocol::UsbFilter,
+) -> bool {
+    let usbredirhost::rusb::Version(major, minor, sub) = d.device_version();
+    let version = (u16::from(major / 10) << 12)
+        | (u16::from(major % 10) << 8)
+        | (u16::from(minor) << 4)
+        | u16::from(sub);
+    let matches = |class| filter.allows(class, d.vendor_id(), d.product_id(), version);
+    if d.class_code() != 0 && !matches(d.class_code()) {
+        return false;
+    }
+    let mut seen = false;
+    for i in 0..d.num_configurations() {
+        let Ok(c) = device.config_descriptor(i) else {
+            return false;
+        };
+        for intf in c.interfaces() {
+            for alt in intf.descriptors() {
+                seen = true;
+                if !matches(alt.class_code()) {
+                    return false;
+                }
+            }
+        }
+    }
+    seen
+}
+
+pub(crate) async fn run_slot(
+    mut channel: UsbRedirChannel,
+    slot: Slot,
 ) -> Result<(), UsbRedirectionError> {
     let (native_output, mut outgoing_bytes) = mpsc::channel(NATIVE_QUEUE_CAPACITY);
     let mut transport_generation = 0_u64;
     let (mut worker_commands, mut worker) =
-        spawn_native_worker(identity, transport_generation, native_output.clone());
+        spawn_native_worker(slot.clone(), transport_generation, native_output.clone());
 
     let result = loop {
         tokio::select! {
@@ -81,7 +203,7 @@ pub async fn run_usb_redirection(
                             stop_native_worker(&worker_commands, &mut worker).await?;
                             transport_generation = inbound.transport_generation;
                             (worker_commands, worker) = spawn_native_worker(
-                                identity,
+                                slot.clone(),
                                 transport_generation,
                                 native_output.clone(),
                             );
@@ -124,7 +246,7 @@ pub async fn run_usb_redirection(
 }
 
 fn spawn_native_worker(
-    identity: UsbDeviceIdentity,
+    slot: Slot,
     transport_generation: u64,
     native_output: mpsc::Sender<(u64, Vec<u8>)>,
 ) -> (
@@ -133,7 +255,7 @@ fn spawn_native_worker(
 ) {
     let (worker_commands, commands) = std_mpsc::channel();
     let worker = tokio::task::spawn_blocking(move || {
-        run_native_worker(identity, transport_generation, commands, native_output)
+        run_native_worker(slot, transport_generation, commands, native_output)
     });
     (worker_commands, worker)
 }
@@ -205,13 +327,11 @@ impl DeviceHandler for NativeHandler {
     fn flush_writes(&mut self) {}
 }
 
-fn run_native_worker(
+fn open_selected(
+    context: &Context,
     identity: UsbDeviceIdentity,
-    transport_generation: u64,
-    commands: std_mpsc::Receiver<WorkerCommand>,
-    native_output: mpsc::Sender<(u64, Vec<u8>)>,
-) -> Result<(), UsbRedirectionError> {
-    let context = Context::new()?;
+    filter: Option<&UsbFilter>,
+) -> Result<usbredirhost::rusb::DeviceHandle<Context>, UsbRedirectionError> {
     let devices = context.devices()?;
     let device = devices
         .iter()
@@ -221,18 +341,67 @@ fn run_native_worker(
                 && device.device_descriptor().is_ok_and(|descriptor| {
                     descriptor.vendor_id() == identity.vendor_id
                         && descriptor.product_id() == identity.product_id
+                        && filter.is_none_or(|f| allowed(device, &descriptor, f))
                 })
         })
         .ok_or(UsbRedirectionError::DeviceNotFound)?;
+    #[cfg(target_os = "linux")]
+    let handle = match device.open() {
+        Err(usbredirhost::rusb::Error::Access) if filter.is_none() => {
+            let lease = tokio::runtime::Handle::current().block_on(acl::authorize(identity))?;
+            let handle = device.open()?;
+            drop(lease);
+            handle
+        }
+        result => result?,
+    };
+    #[cfg(not(target_os = "linux"))]
     let handle = device.open()?;
+    Ok(handle)
+}
+fn run_native_worker(
+    slot: Slot,
+    transport_generation: u64,
+    commands: std_mpsc::Receiver<WorkerCommand>,
+    native_output: mpsc::Sender<(u64, Vec<u8>)>,
+) -> Result<(), UsbRedirectionError> {
+    let context = usb_context()?;
+    let mut state = slot.state.subscribe();
+    state.mark_changed();
+    let mut attached = None;
     let handler = NativeHandler::new(transport_generation, native_output);
-    let native_device = Device::new(&context, Some(handle), handler, 0)?;
+    let native_device = Device::new(&context, None, handler, 0)?;
 
     loop {
+        if state.has_changed().unwrap_or(false) {
+            let desired = state.borrow_and_update().clone();
+            if attached.take().is_some() {
+                native_device.set_device(None)?;
+            }
+            if let Some((d, f)) = desired {
+                match open_selected(&context, d, f.as_ref()) {
+                    Ok(h) if slot.device() == Some(d) => match native_device.set_device(Some(h)) {
+                        Ok(()) => attached = Some(d),
+                        Err(e) => slot.failed(d, e.into())?,
+                    },
+                    Ok(_) => (),
+                    Err(e) => slot.failed(d, e)?,
+                }
+            }
+        }
         match commands.recv_timeout(LIBUSB_EVENT_INTERVAL) {
             Ok(WorkerCommand::PeerBytes(bytes)) => {
                 native_device.handler().append_peer_bytes(&bytes);
-                native_device.read_peer()?;
+                match native_device.read_peer() {
+                    Err(
+                        e @ (usbredirhost::Error::DeviceLost | usbredirhost::Error::DeviceRejected),
+                    ) => {
+                        if let Some(d) = attached.take() {
+                            slot.failed(d, e.into())?;
+                        }
+                    }
+                    result => result?,
+                }
             }
             Ok(WorkerCommand::Stop) | Err(std_mpsc::RecvTimeoutError::Disconnected) => {
                 return Ok(());

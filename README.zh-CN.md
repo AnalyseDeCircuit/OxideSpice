@@ -143,8 +143,7 @@ cargo run -p oxide-spice-helper -- --stdio
 版本、helper 版本、目标三元组和完整编译能力；之后才会接受 `Connect` 并读取 Ticket 或
 SASL 凭据。宿主适配器应直接依赖 `oxide-spice-helper-protocol`，不应复制 IPC 结构。
 
-stdio helper 不启用 GL scanout，因为标准输入输出无法传递 DMA-BUF 文件描述符。需要
-零复制 scanout 的应用可以直接使用客户端接口，或提供明确的 Unix 文件描述符旁路。
+Linux 查看器连接本地虚拟机时，可以从 helper 的专用套接字接收 DMA-BUF，等 GPU 用完再确认。远程 TCP 连接仍走普通画面。[helper IPC 指南](docs/helper-ipc.zh-CN.md#本机-gpu-与音视频)介绍了 EGL 导入、可选的 GStreamer 解码和软件智能卡。
 
 打开 Proxmox 下载的 `.vv` 时，将文件内容交给 `HelperConnectOptions::from_proxmox_vv`。插件可直接用 [`oxide-spice-plugin-devices`](crates/oxide-spice-plugin-devices) 播放声音、采集麦克风，并把用户选定的 USB 设备或读卡器交给 helper。该库不会改变 v0.1.3 发行包的行为。
 

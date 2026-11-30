@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.16)
+project(oxide-spice-softcard LANGUAGES C)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(CACARD REQUIRED IMPORTED_TARGET libcacard)
+add_executable(oxide-spice-softcard main.c)
+target_link_libraries(oxide-spice-softcard PRIVATE PkgConfig::CACARD)
+install(TARGETS oxide-spice-softcard RUNTIME DESTINATION bin)

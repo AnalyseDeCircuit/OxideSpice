@@ -113,6 +113,16 @@ Port 建立有界字节桥。`portState`、`PortDataBinary` 和 `portBreak` 承�
 传输所有权，但不会获得文件系统或物理设备权限。原生工作最多同时运行 64 个 helper
 任务，并随会话一起取消。
 
-stdio 进程不启用 GL scanout，因为标准输入输出无法携带 DMA-BUF 文件描述符。可复用
-客户端仍然支持 Linux Unix 套接字上的 DMA-BUF。零复制 helper 集成需要显式的 Unix
-文件描述符旁路；整数文件描述符不能作为可转移的 JSON 值编码。
+通用 SPICE `.vv` 文件交给 `ViewerFile::parse`。连接参数与标题、全屏、快捷键及设备偏好分别返回；文件中的设置不会自动授权设备。没有内嵌 CA 时使用系统根证书。`disable-channels` 中的通道不会连接，即使订阅也不例外。Main 和 Display 是桌面所必需的，禁用这两类或指定不支持的密码套件会报错。
+
+用 `watchNativeDevices` 获取初始设备列表，之后设备变化时会收到更新（每秒检查一次）。用户同意后才传 `autoRedirectFilter`：规则为 `class,vendor,product,version,allow`，多条用 `|` 分隔，按顺序取第一条匹配，未匹配则拒绝。只自动转发新插入的设备；复合设备的各接口都要通过筛选。`stopUsbRedirection` 释放设备，不断开桌面。Windows 安装 UsbDk 后可用 `OXIDE_SPICE_USB_BACKEND=usbdk` 选择该驱动。Linux 可将 `OXIDE_SPICE_USB_ACL_HELPER` 设为发行版 spice-gtk 授权程序的绝对路径；只有手动选择设备且访问被拒时才请求授权。
+
+软件 CAC 智能卡需要 libcacard 开发包。用 CMake 构建 `native/softcard`，将 `oxide-spice-softcard` 放在 helper 旁边。发送 `startSoftwareSmartcard`，指定服务端提供的智能卡通道、NSS SQL 数据库的绝对路径和三个证书昵称。每次连接有独立进程，私钥留在本机；物理读卡器仍走 PC/SC。
+
+## 本机 GPU 与音视频
+
+1. Linux 查看器先调用 `scanout::Receiver::bind()`，连接时传入 `{"type":"unixScanout","path":"/path/to/spice.sock","receiver":"/path/from/receiver"}`。
+2. 用 `recv()` 接收绘制区域和各平面的文件描述符。在渲染线程上用 `native/scanout` 提供的 `oxide_scanout_import` 导入 EGL 图像，再绑定到纹理，按返回的方向和脏矩形绘制。
+3. 等 GPU 完成读取，再通过 stdio 发送 `{"type":"glDrawDone","frameId":N}`。不再使用时释放图像和描述符。每次只等待一帧，错误的确认会被拒绝，超时会停止图像转发。
+
+编译 helper 时启用 `video-gstreamer` 可优先尝试硬件解码器，需要 GStreamer app/video 开发库和目标机器对应的插件及驱动。解码后仍以 RGBA 传给查看器。播放音频时，用 `ConnectionDevices::presentation_deadline(&event)` 决定视频帧的显示时间，不要阻塞 IPC 读取。

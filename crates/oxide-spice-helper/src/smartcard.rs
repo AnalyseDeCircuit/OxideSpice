@@ -32,6 +32,8 @@ impl PcscReader {
 /// Failures from PC/SC ownership or VSC protocol state transitions.
 #[derive(Debug, thiserror::Error)]
 pub enum SmartcardRedirectionError {
+    #[error("local smartcard worker: {0}")]
+    Io(#[from] std::io::Error),
     #[error("PC/SC failed: {0}")]
     Pcsc(#[from] pcsc::Error),
     #[error("SPICE Smartcard transport failed: {0}")]
@@ -68,20 +70,72 @@ pub fn check_pcsc_client_library() -> Result<(), SmartcardRedirectionError> {
 
 /// Redirects one already-selected PC/SC reader until the SPICE channel closes.
 pub async fn run_smartcard_redirection(
-    mut channel: SmartcardChannel,
+    channel: SmartcardChannel,
     reader: PcscReader,
 ) -> Result<(), SmartcardRedirectionError> {
     let reader_name = reader.name.clone();
     let (card, atr) = tokio::task::spawn_blocking(move || open_card(&reader_name))
         .await
         .map_err(|_| SmartcardRedirectionError::WorkerPanicked)??;
-    let card = Arc::new(card);
-
+    serve(
+        channel,
+        reader.name().to_bytes(),
+        atr,
+        CardIo::Physical(Arc::new(card)),
+    )
+    .await
+}
+enum CardIo {
+    Physical(Arc<Card>),
+    Software {
+        input: tokio::process::ChildStdin,
+        output: tokio::process::ChildStdout,
+    },
+}
+async fn response(out: &mut tokio::process::ChildStdout, max: usize) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let len = out.read_u32().await? as usize;
+    if len == 0 || len > max {
+        return Err(std::io::Error::other("invalid software card response"));
+    }
+    let mut data = vec![0; len];
+    out.read_exact(&mut data).await?;
+    Ok(data)
+}
+impl CardIo {
+    async fn exchange(&mut self, cmd: Arc<[u8]>) -> Result<Vec<u8>, SmartcardRedirectionError> {
+        use tokio::io::AsyncWriteExt;
+        match self {
+            Self::Physical(card) => {
+                let card = card.clone();
+                Ok(
+                    tokio::task::spawn_blocking(move || transmit_apdu(&card, &cmd))
+                        .await
+                        .map_err(|_| SmartcardRedirectionError::WorkerPanicked)??,
+                )
+            }
+            Self::Software { input, output } => {
+                if cmd.is_empty() || cmd.len() > 65544 {
+                    return Err(SmartcardRedirectionError::InvalidState);
+                }
+                input.write_u32(cmd.len() as u32).await?;
+                input.write_all(&cmd).await?;
+                Ok(response(output, 65538).await?)
+            }
+        }
+    }
+}
+async fn serve(
+    mut channel: SmartcardChannel,
+    name: &[u8],
+    atr: Vec<u8>,
+    mut io: CardIo,
+) -> Result<(), SmartcardRedirectionError> {
     channel
         .send(
             SmartcardMessageType::ReaderAdd,
             SMARTCARD_UNDEFINED_READER_ID,
-            reader.name().to_bytes(),
+            name,
         )
         .await?;
     let reader_id = receive_success_acknowledgement(&mut channel).await?;
@@ -96,12 +150,7 @@ pub async fn run_smartcard_redirection(
                 if incoming.reader_id != reader_id {
                     return Err(SmartcardRedirectionError::InvalidState);
                 }
-                let card = card.clone();
-                let command = incoming.data;
-                let response = tokio::task::spawn_blocking(move || transmit_apdu(&card, &command))
-                    .await
-                    .map_err(|_| SmartcardRedirectionError::WorkerPanicked)?;
-                match response {
+                match io.exchange(incoming.data).await {
                     Ok(response) => {
                         channel
                             .send(SmartcardMessageType::Apdu, reader_id, &response)
@@ -146,6 +195,59 @@ pub async fn run_smartcard_redirection(
     }
 }
 
+pub(crate) struct SoftwareCard {
+    child: tokio::process::Child,
+    config: String,
+}
+impl SoftwareCard {
+    pub fn spawn(database: &std::path::Path, certificates: &[String; 3]) -> std::io::Result<Self> {
+        use std::process::Stdio;
+        let db = database
+            .to_str()
+            .filter(|s| {
+                s.len() <= 4096 && !s.contains(['"', '\n', '\r', '\0']) && database.is_absolute()
+            })
+            .ok_or(std::io::Error::other("invalid NSS database path"))?;
+        if certificates.iter().any(|c| {
+            c.is_empty()
+                || c.len() > 256
+                || c.chars().any(|x| x.is_control() || ",()\"".contains(x))
+        }) {
+            return Err(std::io::Error::other("invalid NSS certificate nickname"));
+        }
+        let config = format!(
+            "db=\"sql:{db}\" use_hw=no soft=(,OxideSpice,CAC,,{},{},{})",
+            certificates[0], certificates[1], certificates[2]
+        );
+        let exe = std::env::current_exe()?.with_file_name(format!(
+            "oxide-spice-softcard{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        let child = tokio::process::Command::new(exe)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        Ok(Self { child, config })
+    }
+    pub async fn run(mut self, ch: SmartcardChannel) -> Result<(), SmartcardRedirectionError> {
+        use tokio::io::AsyncWriteExt;
+        let mut input = self.child.stdin.take().unwrap();
+        let mut output = self.child.stdout.take().unwrap();
+        input.write_u32(self.config.len() as u32).await?;
+        input.write_all(self.config.as_bytes()).await?;
+        let atr = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            response(&mut output, 64),
+        )
+        .await
+        .map_err(|_| std::io::Error::other("software card initialization timed out"))??;
+        let result = serve(ch, b"OxideSpice", atr, CardIo::Software { input, output }).await;
+        let _ = self.child.kill().await;
+        result
+    }
+}
 fn open_card(reader_name: &CStr) -> Result<(Card, Vec<u8>), pcsc::Error> {
     let context = Context::establish(Scope::User)?;
     let card = context.connect(

@@ -180,6 +180,7 @@ impl SurfaceHandle {
 /// Coalescible notification that a shared surface contains newer pixels.
 #[derive(Debug, Clone)]
 pub struct FrameEvent {
+    pub multimedia_time: Option<u32>,
     pub connection_generation: u64,
     pub graphics_epoch: u64,
     pub display_channel_id: u8,
@@ -253,6 +254,17 @@ impl std::fmt::Debug for GlFrame {
 
 #[cfg(unix)]
 impl GlFrame {
+    /// Transfer completion to an external renderer. Dropping the returned callback without
+    /// invoking it ends the Display link instead of acknowledging work still using the buffer.
+    pub fn defer_completion(&mut self) -> impl FnOnce() + Send + 'static + use<> {
+        let completion = self.completion.take();
+        move || {
+            if let Some(tx) = completion {
+                let _ = tx.send(());
+            }
+        }
+    }
+
     /// Signals that the host has consumed the dirty scanout region.
     pub fn complete(mut self) {
         if let Some(completion) = self.completion.take() {
@@ -371,11 +383,13 @@ struct StreamRuntime {
 }
 
 struct VideoDecodeCommand {
+    time: u32,
     packet: Arc<[u8]>,
     expected_width: u32,
     expected_height: u32,
-    response:
-        oneshot::Sender<Result<Option<DecodedVideoFrame>, oxide_spice_codecs::VideoDecodeError>>,
+    response: oneshot::Sender<
+        Result<Option<(DecodedVideoFrame, u32)>, oxide_spice_codecs::VideoDecodeError>,
+    >,
 }
 
 struct VideoDecoderWorker {
@@ -408,6 +422,7 @@ impl VideoDecoderWorker {
                         break;
                     }
                     let decode_cancelled = worker_cancelled.clone();
+                    decoder.set_packet_time(command.time);
                     let result = decoder.decode(
                         &command.packet,
                         command.expected_width,
@@ -415,7 +430,12 @@ impl VideoDecoderWorker {
                         DecodeLimits::DISPLAY,
                         move || decode_cancelled.load(Ordering::Acquire),
                     );
-                    let _ = command.response.send(result);
+                    let _ =
+                        command
+                            .response
+                            .send(result.map(|out| {
+                                out.map(|img| (img, decoder.output_time(command.time)))
+                            }));
                 }
             })?;
         initialization
@@ -430,13 +450,15 @@ impl VideoDecoderWorker {
     async fn decode(
         &self,
         packet: Arc<[u8]>,
+        time: u32,
         expected_width: u32,
         expected_height: u32,
-    ) -> Result<Option<DecodedVideoFrame>, ClientError> {
+    ) -> Result<Option<(DecodedVideoFrame, u32)>, ClientError> {
         let (response, decoded) = oneshot::channel();
         self.commands
             .send(VideoDecodeCommand {
                 packet,
+                time,
                 expected_width,
                 expected_height,
                 response,
@@ -2416,16 +2438,17 @@ where
                             }
                             continue;
                         }
-                        decoded = stream.decoder.decode(compressed, frame_width, frame_height) => decoded,
+                        decoded = stream.decoder.decode(compressed, frame.multimedia_time,frame_width, frame_height) => decoded,
                     }?;
-                    if let Some(image) = image {
+                    if let Some((image, pts)) = image {
                         let surface = surface_for_update(&surfaces, create.surface_id)?;
                         surface.inner.write().await.blit_stream_frame(
                             destination,
                             &create.clip,
                             &image,
                         )?;
-                        notify_surface(
+                        notify_surface_at(
+                            Some(pts),
                             &frame_sender,
                             connection_generation,
                             graphics_epoch,
@@ -3037,12 +3060,32 @@ fn notify_surface(
     dirty: Rect,
     surface: SurfaceHandle,
 ) {
+    notify_surface_at(
+        None,
+        sender,
+        connection_generation,
+        graphics_epoch,
+        surface_id,
+        dirty,
+        surface,
+    );
+}
+fn notify_surface_at(
+    multimedia_time: Option<u32>,
+    sender: &DisplaySender<FrameEvent>,
+    connection_generation: u64,
+    graphics_epoch: u64,
+    surface_id: u32,
+    dirty: Rect,
+    surface: SurfaceHandle,
+) {
     if !surface.is_primary {
         return;
     }
     sender.publish(
         (surface.display_channel_id, surface_id),
         FrameEvent {
+            multimedia_time,
             connection_generation,
             graphics_epoch,
             display_channel_id: surface.display_channel_id,

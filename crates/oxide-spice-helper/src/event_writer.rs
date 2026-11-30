@@ -306,6 +306,7 @@ mod tests {
             shared: shared.clone(),
         };
         let frame = |channel, pixel| HelperEvent::Frame {
+            multimedia_time: None,
             connection_generation: 1,
             graphics_epoch: 1,
             display_channel_id: channel,

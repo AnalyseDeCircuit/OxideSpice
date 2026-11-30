@@ -35,6 +35,8 @@ macOS, and native SSPI Kerberos on Windows.
 
 Pass the contents of a freshly downloaded `.vv` to `HelperConnectOptions::from_proxmox_vv`. Keep the file and input buffer private: both the routing ticket and the guest password are transient. The result is an ordinary Connect request after Hello. Each SPICE channel opens its own HTTP CONNECT to the proxy, using the opaque `host` ticket and `tls-port` as its destination. TLS authenticates the node using the supplied CA and full `host-subject`, before sending the guest password. A new proxy destination requires a fresh ticket; migration never falls back to a direct connection.
 
+For other SPICE files, use `ViewerFile::parse`. It separates connection settings from title, fullscreen, hotkeys and device preferences. Parsing never grants USB or smartcard access. Without an embedded CA, TLS uses system roots. Channels listed in `disable-channels` are not linked, even if requested in subscriptions. Main and Display are required; disabling either or requesting an unsupported cipher policy is an error.
+
 ### Mixed plain/TLS servers
 
 Use `endpoint: {"type":"channelPorts","host":"vm.example","port":5900,"tlsPort":5901,"secureChannels":["main","inputs"]}` and the usual verified `transportSecurity` (`tls` or `tlsSubject`). Listed channel families always use the TLS port; the others use the plain port. A TLS error fails that link without retrying it in clear. Channel names are `main`, `display`, `inputs`, `cursor`, `playback`, `record`, `tunnel`, `smartcard`, `usbredir`, `port`, and `webdav`. Keep the existing TCP/TLS or Proxmox endpoint for all-TLS sessions.
@@ -122,7 +124,14 @@ default device. Unconfigured channels retain transport ownership but receive no 
 physical-device authority. Native work is bounded to 64 concurrent helper tasks and is cancelled
 with the session.
 
-The stdio process disables GL scanout capability because stdin/stdout cannot carry DMA-BUF file
-descriptors. The reusable client still supports DMA-BUF over Linux Unix sockets. Zero-copy helper
-integration requires an explicit Unix descriptor side channel; an integer file descriptor cannot
-be encoded as a transferable JSON value.
+Use `watchNativeDevices` for an initial inventory and subsequent changes (one scan per second). Supply `autoRedirectFilter` after local approval: each ordered rule is `class,vendor,product,version,allow`, separated by `|`; unmatched devices are denied. Auto-attach applies to newly observed devices, not the initial list; composite devices must pass the interface checks. `stopUsbRedirection` releases a device without closing the session. On Windows set `OXIDE_SPICE_USB_BACKEND=usbdk` for an installed UsbDk driver. On Linux set `OXIDE_SPICE_USB_ACL_HELPER` to the absolute path of the distribution's spice-gtk PolicyKit helper if manual selections should prompt for access. Auto-attach never prompts.
+
+For a software CAC card, build `native/softcard` with CMake and libcacard development files. Install `oxide-spice-softcard` beside the helper. Send `startSoftwareSmartcard` with the offered channel ID, absolute path to an NSS SQL database and three certificate nicknames. Each connection gets its own companion process. Only APDUs cross the SPICE connection; private keys stay local. Physical readers still use PC/SC.
+
+## Local GPU and media
+
+1. On Linux, call `scanout::Receiver::bind()` before connecting. Send `{"type":"unixScanout","path":"/path/to/spice.sock","receiver":"/path/from/receiver"}` as the endpoint.
+2. Receive a draw and owned plane descriptors with `recv()`. On the rendering thread, import them with `oxide_scanout_import` (the optional `native/scanout` CMake library), then bind the EGL image to the viewer's texture. Respect the orientation and dirty rectangle.
+3. After GPU work finishes, send `{"type":"glDrawDone","frameId":N}` on stdio. Release the image and descriptors when no longer in use. Only one draw is outstanding; an unexpected acknowledgement is rejected and a timeout stops the bridge.
+
+Build the helper with `--features video-gstreamer` to try installed hardware decoders first. This requires GStreamer app/video development libraries and matching runtime plugins and drivers. Decoded video still uses RGBA canvas updates. When playing audio, use `ConnectionDevices::presentation_deadline(&event)` to schedule frames on the render loop without blocking IPC.

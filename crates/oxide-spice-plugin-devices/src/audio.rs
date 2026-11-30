@@ -31,6 +31,8 @@ pub(crate) struct Pipe {
     output: Format,
     samples: VecDeque<f32>,
     phase: u64,
+    tail_time: Option<u32>,
+    audible: Option<(u32, std::time::Instant, std::time::Duration)>,
     max: usize,
     gain: Vec<u16>,
     muted: bool,
@@ -43,6 +45,8 @@ impl Pipe {
             output,
             samples: VecDeque::with_capacity(max),
             phase: 0,
+            tail_time: None,
+            audible: None,
             max,
             gain: Vec::new(),
             muted: false,
@@ -168,17 +172,24 @@ impl LocalStream {
         p.gain = volumes.iter().copied().take(8).collect();
         p.muted = muted;
     }
-    pub fn playback(&self, bytes: &[u8], discontinuity: bool) -> Result<()> {
+    pub fn playback(&self, bytes: &[u8], time: u32, discontinuity: bool) -> Result<()> {
         self.check()?;
         let n = self.format.channels;
         if !bytes.len().is_multiple_of(n * 2) {
             return Err(DeviceError::Format);
         }
         let mut p = self.pipe.lock().unwrap();
-        if discontinuity {
+        if discontinuity
+            || p.tail_time
+                .is_some_and(|old| (time.wrapping_sub(old) as i32).unsigned_abs() > 100)
+        {
+            p.audible = None;
             p.samples.clear();
             p.phase = 0;
         }
+        p.tail_time = Some(time.wrapping_add(
+            ((bytes.len() / (n * 2)) as u64 * 1000 / u64::from(p.input.rate)) as u32,
+        ));
         let mut frame = [0f32; 8];
         for samples in bytes.chunks_exact(n * 2) {
             for (out, s) in frame.iter_mut().zip(samples.chunks_exact(2)) {
@@ -187,6 +198,14 @@ impl LocalStream {
             p.push(&frame[..n]);
         }
         Ok(())
+    }
+    pub(crate) fn deadline(
+        &self,
+        video: u32,
+        now: std::time::Instant,
+    ) -> Option<std::time::Instant> {
+        let p = self.pipe.lock().unwrap();
+        presentation_time(p.audible, video, now)
     }
     pub fn recorded(&self) -> Result<Vec<u8>> {
         self.check()?;
@@ -203,6 +222,21 @@ impl LocalStream {
         }
         Ok(bytes)
     }
+}
+fn presentation_time(
+    audible: Option<(u32, std::time::Instant, std::time::Duration)>,
+    video: u32,
+    now: std::time::Instant,
+) -> Option<std::time::Instant> {
+    let (audio, at, span) = audible?;
+    if now > at + span + std::time::Duration::from_millis(50) {
+        return None;
+    }
+    let delta = video.wrapping_sub(audio) as i32;
+    if !(0..=250).contains(&delta) {
+        return Some(now);
+    }
+    Some(now.max(at + std::time::Duration::from_millis(delta as u64)))
 }
 fn capture<T: SizedSample>(
     dev: &cpal::Device,
@@ -240,17 +274,42 @@ fn play<T: SizedSample + FromSample<f32>>(
     let channels = usize::from(cfg.channels);
     dev.build_output_stream(
         cfg,
-        move |data: &mut [T], _| {
+        move |data: &mut [T], info| {
             data.fill(T::EQUILIBRIUM);
             if let Ok(mut p) = pipe.try_lock() {
                 let mut buf = [0.; 8];
+                let start = p.tail_time.map(|end| {
+                    end.wrapping_sub(
+                        ((p.samples.len() / p.input.channels) as u64 * 1000
+                            / u64::from(p.input.rate)) as u32,
+                    )
+                });
+                let stamp = info.timestamp();
+                let at = std::time::Instant::now()
+                    + stamp
+                        .playback
+                        .duration_since(&stamp.callback)
+                        .unwrap_or_default();
+                let mut written = 0;
                 for frame in data.chunks_exact_mut(channels) {
                     if !p.read(&mut buf[..channels]) {
                         break;
                     }
+                    written += 1u64;
                     for (i, s) in frame.iter_mut().enumerate() {
                         *s = T::from_sample(buf[i]);
                     }
+                }
+                if written > 0 {
+                    p.audible = start.map(|t| {
+                        (
+                            t,
+                            at,
+                            std::time::Duration::from_micros(
+                                written * 1_000_000 / u64::from(p.output.rate),
+                            ),
+                        )
+                    });
                 }
             }
         },
@@ -262,6 +321,19 @@ fn play<T: SizedSample + FromSample<f32>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn video_follows_the_live_audio_clock_across_wrap() {
+        use std::time::{Duration as D, Instant};
+        let now = Instant::now();
+        let clock = Some((u32::MAX - 5, now, D::from_millis(20)));
+        assert_eq!(
+            presentation_time(clock, 4, now),
+            Some(now + D::from_millis(10))
+        );
+        assert_eq!(presentation_time(clock, u32::MAX - 9, now), Some(now));
+        assert_eq!(presentation_time(clock, 4, now + D::from_secs(1)), None);
+        assert_eq!(presentation_time(None, 4, now), None);
+    }
     #[test]
     fn stereo_input_is_mixed_resampled_and_muted_in_whole_frames() {
         let mut pipe = Pipe::new(

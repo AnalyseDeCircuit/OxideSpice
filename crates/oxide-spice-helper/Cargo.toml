@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+video-gstreamer = ["oxide-spice-client/video-gstreamer"]
 default = [
     "audio-opus",
     "composite-pixman",
@@ -22,7 +23,7 @@ audio-opus = ["oxide-spice-client/audio-opus"]
 composite-pixman = ["oxide-spice-client/composite-pixman"]
 sasl-gssapi = ["oxide-spice-client/sasl-gssapi"]
 smartcard = ["dep:pcsc"]
-tls-ring = ["oxide-spice-client/tls-ring"]
+tls-ring = ["oxide-spice-client/tls-ring", "dep:rustls-native-certs"]
 usbredir = ["dep:usbredirhost"]
 video-h264 = ["oxide-spice-client/video-h264"]
 video-h265 = ["oxide-spice-client/video-h265"]
@@ -30,6 +31,7 @@ video-vpx = ["oxide-spice-client/video-vpx"]
 webdav = ["dep:dav-server", "dep:hyper", "dep:hyper-util"]
 
 [dependencies]
+rustls-native-certs = { version = "0.8", optional = true }
 dav-server = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }
 hyper-util = { workspace = true, optional = true }
@@ -38,7 +40,7 @@ oxide-spice-helper-protocol.workspace = true
 oxide-spice-protocol = { path = "../oxide-spice-protocol" }
 pcsc = { workspace = true, optional = true }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "process"] }
 usbredirhost = { workspace = true, optional = true }
 
 [lints]

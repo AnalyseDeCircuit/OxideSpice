@@ -55,7 +55,9 @@ mod tests {
                     capabilities
                 })
                 .unwrap(),
-            Some(HelperRequest::ListNativeDevices)
+            Some(HelperRequest::WatchNativeDevices {
+                auto_redirect_filter: None
+            })
         ));
         let inventory = HelperEvent::NativeDevices {
             usb_devices: vec![usb.clone()],
@@ -70,6 +72,11 @@ mod tests {
         assert!(
             matches!(devices.redirect_smartcard(8,"reader"),Ok(HelperRequest::StartSmartcardRedirection{channel_id:8,display_name}) if display_name=="reader")
         );
+        assert!(matches!(
+            devices.release_usb(4),
+            Ok(HelperRequest::StopUsbRedirection { channel_id: 4 })
+        ));
+        assert!(devices.release_usb(8).is_err());
         assert!(devices.redirect_usb(8, &usb).is_err());
         assert!(devices.redirect_smartcard(8, "other").is_err());
         devices
@@ -125,6 +132,19 @@ impl ConnectionDevices {
     pub fn smartcard_readers(&self) -> &[String] {
         &self.readers
     }
+    /// Only enable automatic attachment after the local user authorizes the filter.
+    pub fn watch_usb(&self, rules: Option<&str>) -> Result<HelperRequest> {
+        if !self.subscriptions.usbredir || self.channels.is_none() {
+            return Err(DeviceError::Unavailable);
+        }
+        if let Some(r) = rules {
+            r.parse::<oxide_spice_helper_protocol::UsbFilter>()
+                .map_err(|_| DeviceError::Unavailable)?;
+        }
+        Ok(HelperRequest::WatchNativeDevices {
+            auto_redirect_filter: rules.map(Into::into),
+        })
+    }
     pub fn refresh_devices(&self) -> Result<HelperRequest> {
         if self.channels.is_some() && (self.subscriptions.usbredir || self.subscriptions.smartcard)
         {
@@ -151,6 +171,37 @@ impl ConnectionDevices {
         Ok(HelperRequest::StartUsbRedirection {
             channel_id,
             device: device.clone(),
+        })
+    }
+    pub fn release_usb(&self, channel_id: u8) -> Result<HelperRequest> {
+        if !self.subscriptions.usbredir
+            || !self
+                .channels
+                .as_ref()
+                .is_some_and(|c| c.usbredir_channel_ids.contains(&channel_id))
+        {
+            return Err(DeviceError::Unavailable);
+        }
+        Ok(HelperRequest::StopUsbRedirection { channel_id })
+    }
+    pub fn software_smartcard(
+        &self,
+        channel_id: u8,
+        database: std::path::PathBuf,
+        certificates: [String; 3],
+    ) -> Result<HelperRequest> {
+        if !self.subscriptions.smartcard
+            || !self
+                .channels
+                .as_ref()
+                .is_some_and(|c| c.smartcard_channel_ids.contains(&channel_id))
+        {
+            return Err(DeviceError::Unavailable);
+        }
+        Ok(HelperRequest::StartSoftwareSmartcard {
+            channel_id,
+            database,
+            certificates,
         })
     }
     pub fn redirect_smartcard(&self, channel_id: u8, reader: &str) -> Result<HelperRequest> {
@@ -188,7 +239,9 @@ impl ConnectionDevices {
                     || (self.subscriptions.smartcard
                         && !capabilities.smartcard_channel_ids.is_empty())
                 {
-                    return Ok(Some(HelperRequest::ListNativeDevices));
+                    return Ok(Some(HelperRequest::WatchNativeDevices {
+                        auto_redirect_filter: None,
+                    }));
                 }
             }
             NativeDevices {
@@ -248,6 +301,7 @@ impl ConnectionDevices {
                 channel_id,
                 stream_generation,
                 pcm_s16le,
+                timestamp_ms,
                 discontinuity,
                 channels,
                 sample_rate_hz,
@@ -259,7 +313,7 @@ impl ConnectionDevices {
                     if s.format != Format::new(*channels, *sample_rate_hz)? {
                         return Err(DeviceError::Format);
                     }
-                    s.playback(pcm_s16le, *discontinuity)?;
+                    s.playback(pcm_s16le, *timestamp_ms, *discontinuity)?;
                 }
             }
             PlaybackSettings {
@@ -353,6 +407,27 @@ impl ConnectionDevices {
             _ => {}
         }
         Ok(None)
+    }
+
+    /// Schedule stream video against samples actually submitted to the speaker.
+    /// Canvas updates, underruns and unrelated connection generations are immediately presentable.
+    pub fn presentation_deadline(&self, event: &HelperEvent) -> std::time::Instant {
+        let now = std::time::Instant::now();
+        if let HelperEvent::Frame {
+            connection_generation,
+            multimedia_time: Some(pts),
+            ..
+        } = event
+        {
+            return self
+                .playback
+                .iter()
+                .filter(|(_, s)| s.generation.0 == *connection_generation)
+                .filter_map(|(id, s)| s.deadline(*pts, now).map(|d| (id, d)))
+                .min_by_key(|(id, _)| *id)
+                .map_or(now, |(_, d)| d);
+        }
+        now
     }
 
     /// Drain on the plugin's media tick (typically 10–20 ms), outside the audio callback.

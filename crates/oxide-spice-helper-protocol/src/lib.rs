@@ -2,7 +2,13 @@
 
 mod handshake;
 mod proxmox;
+#[cfg(unix)]
+pub mod scanout;
+mod usb_filter;
+mod vv;
 pub use proxmox::ProxmoxConfigError;
+pub use usb_filter::UsbFilter;
+pub use vv::ViewerFile;
 mod wire;
 
 pub use handshake::{

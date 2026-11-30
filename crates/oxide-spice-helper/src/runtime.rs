@@ -35,10 +35,13 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 use crate::event_writer::EventSender;
+#[cfg(unix)]
+mod gl;
+mod inventory;
 #[cfg(feature = "smartcard")]
 use crate::smartcard::{list_pcsc_readers, run_smartcard_redirection};
 #[cfg(feature = "usbredir")]
-use crate::usbredir::{UsbDeviceIdentity, list_usb_devices, run_usb_redirection};
+use crate::usbredir::{UsbDeviceIdentity, list_usb_devices};
 #[cfg(feature = "webdav")]
 use crate::webdav::{WebDavConfig, run_webdav};
 
@@ -88,6 +91,8 @@ struct SessionResources {
     smartcard_channel_ids: Vec<u8>,
     webdav_channel_ids: Vec<u8>,
     port_channel_ids: Vec<u8>,
+    #[cfg(feature = "usbredir")]
+    usb_slots: HashMap<u8, crate::usbredir::Slot>,
     _usbredir_channels: Vec<UsbRedirChannel>,
     _smartcard_channels: Vec<SmartcardChannel>,
     _port_channels: Vec<oxide_spice_client::PortChannel>,
@@ -97,6 +102,9 @@ struct SessionResources {
     port_senders: HashMap<u8, mpsc::Sender<HelperPortCommand>>,
     port_tasks: JoinSet<u8>,
     background_tasks: JoinSet<()>,
+    inventory: inventory::Watcher,
+    #[cfg(unix)]
+    gl_acks: Option<gl::Acks>,
     pending_clipboard_requests: HashMap<u64, oxide_spice_client::ClipboardRequest>,
     last_cursor_shape: CursorShapeCache,
 }
@@ -163,7 +171,23 @@ pub(crate) async fn run_helper(
     })?;
     #[cfg(feature = "tls-ring")]
     let request_tickets = options.request_migration_tickets;
-    let connect_options = match build_connect_options(options) {
+    #[cfg(unix)]
+    let receiver = match &options.endpoint {
+        HelperEndpoint::UnixScanout { receiver, .. } => Some(receiver.clone()),
+        _ => None,
+    };
+    #[cfg(unix)]
+    let mut scanout = None;
+    let connect_options = match build_connect_options(options).and_then(|config| {
+        #[cfg(unix)]
+        {
+            scanout = receiver
+                .map(|path| oxide_spice_helper_protocol::scanout::Sender::connect(&path))
+                .transpose()
+                .map_err(|e| HelperRuntimeError::Configuration(e.to_string()))?;
+        }
+        Ok(config)
+    }) {
         Ok(options) => options,
         Err(error) => {
             send_runtime_error(&events, &error)?;
@@ -194,6 +218,21 @@ pub(crate) async fn run_helper(
         }
     };
     let mut resources = take_session_resources(session);
+    #[cfg(unix)]
+    if let Some(socket) = scanout {
+        let frames = resources
+            .session
+            .take_gl_frames()
+            .ok_or_else(|| HelperRuntimeError::HostApi("missing scanout receiver".into()))?;
+        let acks = gl::Acks::default();
+        resources.gl_acks = Some(acks.clone());
+        resources.integration_tasks.spawn(async move {
+            IntegrationCompletion {
+                context: "local GPU scanout".into(),
+                result: gl::forward(frames, socket, acks).await,
+            }
+        });
+    }
     let drive_result = drive_session(&mut resources, &mut requests, &events).await;
     let shutdown_result = shutdown_session(resources, &events).await;
     let result = session_result(drive_result, shutdown_result);
@@ -251,8 +290,26 @@ async fn drive_session(
     start_generic_port_bridges(resources, events.clone());
 
     let mut record_poll = tokio::time::interval(RECORD_STATE_POLL_INTERVAL);
+    let mut device_poll = tokio::time::interval(Duration::from_secs(1));
+    device_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
+            _=device_poll.tick(),if resources.inventory.enabled=>resources.inventory.schedule(!resources.usbredir_channel_ids.is_empty(),!resources.smartcard_channel_ids.is_empty()),
+            update=resources.inventory.tasks.join_next(),if !resources.inventory.tasks.is_empty()=>{
+                if let Some(Ok(snapshot))=update {
+                    #[cfg(feature="usbredir")]
+                    for slot in resources.usb_slots.values(){if let Some(d)=slot.device() && snapshot.removed(d){slot.remove(d);}}
+                    let fresh=resources.inventory.accept(snapshot,events)?;
+                    #[cfg(feature="usbredir")]
+                    for device in fresh {
+                        let Some(ch)=resources._usbredir_channels.first().map(|c|c.channel_id()).or_else(||resources.usb_slots.iter().filter(|(_,s)|s.device().is_none()).map(|(&id,_)|id).min()) else{break};
+                        if let Err(msg)=start_filtered_usb(resources,ch,device,resources.inventory.filter.clone(),events){
+                            send_action_error(events,&msg)?;
+                        }
+                    }
+                    #[cfg(not(feature="usbredir"))] let _=fresh;
+                }
+            }
             request = requests.recv() => {
                 let Some(request) = request else {
                     break;
@@ -436,7 +493,16 @@ pub(crate) fn build_connect_options(
         ));
     }
     use oxide_spice_client::ConnectionEndpoint;
+    let enable_gl = matches!(&endpoint, HelperEndpoint::UnixScanout { .. });
     let endpoint = match endpoint {
+        #[cfg(target_os = "linux")]
+        HelperEndpoint::UnixScanout { path, .. } => ConnectionEndpoint::Unix { path },
+        #[cfg(not(target_os = "linux"))]
+        HelperEndpoint::UnixScanout { .. } => {
+            return Err(HelperRuntimeError::Configuration(
+                "DMA-BUF scanout requires a Linux Unix-domain SPICE endpoint".into(),
+            ));
+        }
         HelperEndpoint::ChannelPorts {
             host,
             port,
@@ -471,7 +537,12 @@ pub(crate) fn build_connect_options(
     };
     let mut connect_options =
         ConnectOptions::for_endpoint(endpoint, TicketSecret::new(ticket.into_inner()));
-    connect_options.enable_gl_scanout = false;
+    connect_options.disabled_channels =
+        Vec::<oxide_spice_helper_protocol::HelperSecureChannel>::from(subscriptions.disabled)
+            .into_iter()
+            .map(Into::into)
+            .collect();
+    connect_options.enable_gl_scanout = enable_gl;
     connect_options.subscriptions = ChannelSubscriptions {
         playback: subscriptions.playback,
         record: subscriptions.record,
@@ -480,6 +551,37 @@ pub(crate) fn build_connect_options(
     };
     connect_options.transport_security = match transport_security {
         HelperTransportSecurity::Plain => TransportSecurity::Plain,
+        #[cfg(feature = "tls-ring")]
+        HelperTransportSecurity::SystemTls {
+            server_name,
+            host_subject,
+        } => {
+            let native = rustls_native_certs::load_native_certs();
+            let mut roots = RootCertStore::empty();
+            roots.add_parsable_certificates(native.certs);
+            if roots.is_empty() {
+                return Err(HelperRuntimeError::Configuration(
+                    "no system CA certificates are available".into(),
+                ));
+            }
+            if let Some(subject) = host_subject {
+                TransportSecurity::tls_with_subject(roots, &subject)
+                    .map_err(|e| HelperRuntimeError::Configuration(e.to_string()))?
+            } else {
+                let config = Arc::new(
+                    ClientConfig::builder()
+                        .with_root_certificates(roots)
+                        .with_no_client_auth(),
+                );
+                connect_options.migration_tls_policy = Some(Arc::new(HostnameMigrationTlsPolicy {
+                    client_config: config.clone(),
+                }));
+                TransportSecurity::Tls {
+                    server_name,
+                    client_config: config,
+                }
+            }
+        }
         #[cfg(feature = "tls-ring")]
         HelperTransportSecurity::TlsSubject {
             host_subject,
@@ -607,6 +709,8 @@ fn take_session_resources(mut session: Session) -> SessionResources {
         smartcard_channel_ids,
         webdav_channel_ids,
         port_channel_ids,
+        #[cfg(feature = "usbredir")]
+        usb_slots: HashMap::new(),
         _usbredir_channels: usbredir_channels,
         _smartcard_channels: smartcard_channels,
         _port_channels: port_channels,
@@ -616,6 +720,9 @@ fn take_session_resources(mut session: Session) -> SessionResources {
         port_senders: HashMap::new(),
         port_tasks: JoinSet::new(),
         background_tasks: JoinSet::new(),
+        inventory: Default::default(),
+        #[cfg(unix)]
+        gl_acks: None,
         session,
         inputs,
         input_mouse_events,
@@ -823,11 +930,33 @@ fn send_port_command(
 }
 
 #[cfg(feature = "usbredir")]
-fn start_usb_integration(
+fn start_filtered_usb(
     resources: &mut SessionResources,
     channel_id: u8,
     device: HelperUsbDeviceIdentity,
+    filter: Option<oxide_spice_helper_protocol::UsbFilter>,
+    events: &EventSender,
 ) -> Result<(), String> {
+    let device = UsbDeviceIdentity {
+        bus_number: device.bus_number,
+        device_address: device.device_address,
+        vendor_id: device.vendor_id,
+        product_id: device.product_id,
+    };
+    if resources
+        .usb_slots
+        .values()
+        .any(|s| s.device() == Some(device))
+    {
+        return Err("USB device already selected".into());
+    }
+    if let Some(slot) = resources.usb_slots.get(&channel_id) {
+        return if slot.attach(device, filter) {
+            Ok(())
+        } else {
+            Err("USB redirection channel already active".into())
+        };
+    }
     ensure_integration_task_capacity(resources)?;
     let position = resources
         ._usbredir_channels
@@ -837,33 +966,18 @@ fn start_usb_integration(
         return Err("unknown or already active USB redirection channel id".to_owned());
     };
     let channel = resources._usbredir_channels.swap_remove(position);
+    let slot = crate::usbredir::Slot::new(device, filter, Some(events.clone()));
+    resources.usb_slots.insert(channel_id, slot.clone());
     resources.integration_tasks.spawn(async move {
-        let result = run_usb_redirection(
-            channel,
-            UsbDeviceIdentity {
-                bus_number: device.bus_number,
-                device_address: device.device_address,
-                vendor_id: device.vendor_id,
-                product_id: device.product_id,
-            },
-        )
-        .await
-        .map_err(|error| error.to_string());
+        let result = crate::usbredir::run_slot(channel, slot)
+            .await
+            .map_err(|error| error.to_string());
         IntegrationCompletion {
             context: format!("USB redirection channel {channel_id}"),
             result,
         }
     });
     Ok(())
-}
-
-#[cfg(not(feature = "usbredir"))]
-fn start_usb_integration(
-    _resources: &mut SessionResources,
-    _channel_id: u8,
-    _device: HelperUsbDeviceIdentity,
-) -> Result<(), String> {
-    Err("USB redirection support is disabled in this helper build".to_owned())
 }
 
 #[cfg(feature = "smartcard")]
@@ -1169,6 +1283,28 @@ async fn handle_request(
                 .await
                 .map_err(|error| error.to_string())
         }
+        HelperRequest::WatchNativeDevices {
+            auto_redirect_filter,
+        } => resources.inventory.configure(
+            auto_redirect_filter,
+            !resources.usbredir_channel_ids.is_empty()
+                || !resources.smartcard_channel_ids.is_empty(),
+        ),
+        HelperRequest::GlDrawDone { frame_id } => {
+            #[cfg(unix)]
+            {
+                resources
+                    .gl_acks
+                    .as_ref()
+                    .ok_or("scanout not active".to_owned())
+                    .and_then(|acks| acks.finish(frame_id))
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = frame_id;
+                Err("scanout not active".into())
+            }
+        }
         HelperRequest::ListNativeDevices => {
             start_native_device_discovery(resources, events.clone())
         }
@@ -1178,7 +1314,61 @@ async fn handle_request(
             read_only,
         } => start_webdav_integration(resources, channel_id, root, read_only),
         HelperRequest::StartUsbRedirection { channel_id, device } => {
-            start_usb_integration(resources, channel_id, device)
+            #[cfg(feature = "usbredir")]
+            {
+                start_filtered_usb(resources, channel_id, device, None, events)
+            }
+            #[cfg(not(feature = "usbredir"))]
+            {
+                let _ = (channel_id, device);
+                Err("USB redirection support is disabled".into())
+            }
+        }
+        HelperRequest::StopUsbRedirection { channel_id } => {
+            #[cfg(feature = "usbredir")]
+            {
+                resources
+                    .usb_slots
+                    .get(&channel_id)
+                    .and_then(|slot| slot.device().map(|id| slot.remove(id)))
+                    .ok_or_else(|| "USB channel has no selected device".into())
+            }
+            #[cfg(not(feature = "usbredir"))]
+            {
+                let _ = channel_id;
+                Err("USB redirection support is disabled".into())
+            }
+        }
+        HelperRequest::StartSoftwareSmartcard {
+            channel_id,
+            database,
+            certificates,
+        } => {
+            #[cfg(feature = "smartcard")]
+            {
+                ensure_integration_task_capacity(resources).and_then(|()| {
+                    let pos = resources
+                        ._smartcard_channels
+                        .iter()
+                        .position(|c| c.channel_id() == channel_id)
+                        .ok_or("unknown or already active smartcard channel")?;
+                    let worker = crate::smartcard::SoftwareCard::spawn(&database, &certificates)
+                        .map_err(|e| e.to_string())?;
+                    let ch = resources._smartcard_channels.swap_remove(pos);
+                    resources.integration_tasks.spawn(async move {
+                        IntegrationCompletion {
+                            context: format!("software smartcard channel {channel_id}"),
+                            result: worker.run(ch).await.map_err(|e| e.to_string()),
+                        }
+                    });
+                    Ok(())
+                })
+            }
+            #[cfg(not(feature = "smartcard"))]
+            {
+                let _ = (channel_id, database, certificates);
+                Err("smartcard support is disabled".into())
+            }
         }
         HelperRequest::StartSmartcardRedirection {
             channel_id,
@@ -1526,6 +1716,7 @@ async fn publish_frame(
         )
     };
     events.send_frame(HelperEvent::Frame {
+        multimedia_time: frame.multimedia_time,
         connection_generation: frame.connection_generation,
         graphics_epoch: frame.graphics_epoch,
         display_channel_id: frame.display_channel_id,

@@ -623,6 +623,7 @@ pub struct ConnectOptions {
     pub maximum_smartcard_channels: usize,
     pub maximum_port_channels: usize,
     pub enable_gl_scanout: bool,
+    pub disabled_channels: Vec<ChannelType>,
     pub subscriptions: ChannelSubscriptions,
 }
 
@@ -658,6 +659,7 @@ impl ConnectOptions {
             maximum_smartcard_channels: DEFAULT_MAX_SMARTCARD_CHANNELS,
             maximum_port_channels: DEFAULT_MAX_PORT_CHANNELS,
             enable_gl_scanout: true,
+            disabled_channels: Vec::new(),
             subscriptions: ChannelSubscriptions::default(),
         }
     }
@@ -798,7 +800,7 @@ pub struct Session {
     cancel_sender: watch::Sender<bool>,
     supervisor: Option<JoinHandle<Result<(), ClientError>>>,
     #[cfg(unix)]
-    gl_frame_events: GlFrameEvents,
+    gl_frame_events: Option<GlFrameEvents>,
 }
 
 impl fmt::Debug for Session {
@@ -854,7 +856,7 @@ impl Session {
         let (
             main_channel,
             main_init,
-            channels,
+            mut channels,
             initial_mouse_mode,
             agent_bootstrap,
             initial_server_identity,
@@ -862,6 +864,9 @@ impl Session {
         ) = timeout(options.handshake_timeout, bootstrap_main(main_channel))
             .await
             .map_err(|_| handshake_timeout_error("Main bootstrap timed out"))??;
+        channels
+            .channels
+            .retain(|ch| !options.disabled_channels.contains(&ch.channel_type));
         let display_ids: Vec<_> = channels
             .channels
             .iter()
@@ -1328,7 +1333,7 @@ impl Session {
             cancel_sender,
             supervisor: Some(supervisor),
             #[cfg(unix)]
-            gl_frame_events,
+            gl_frame_events: Some(gl_frame_events),
         })
     }
 
@@ -1431,7 +1436,16 @@ impl Session {
     /// Waits for the next DMA-BUF dirty region and transfers its completion token to the caller.
     #[cfg(unix)]
     pub async fn next_gl_frame(&mut self) -> Result<crate::display::GlFrame, ClientError> {
-        self.gl_frame_events.next().await
+        self.gl_frame_events
+            .as_mut()
+            .ok_or(ClientError::Configuration("scanout receiver already taken"))?
+            .next()
+            .await
+    }
+
+    #[cfg(unix)]
+    pub fn take_gl_frames(&mut self) -> Option<GlFrameEvents> {
+        self.gl_frame_events.take()
     }
 
     /// Cancels all channel owners and waits until the supervisor has reaped them.
@@ -1818,6 +1832,15 @@ fn first_channel(channels: &ChannelsList, channel_type: ChannelType) -> Option<C
 
 /// Validates values whose failure is independent of network state.
 fn validate_options(options: &ConnectOptions) -> Result<(), ClientError> {
+    if options
+        .disabled_channels
+        .iter()
+        .any(|c| matches!(c, ChannelType::Main | ChannelType::Display))
+    {
+        return Err(ClientError::Configuration(
+            "Main and Display channels are required",
+        ));
+    }
     match &options.endpoint {
         ConnectionEndpoint::ChannelPorts {
             host,
@@ -4045,7 +4068,8 @@ mod tests {
             assert_eq!(message_type, main_client::ATTACH_CHANNELS);
             assert!(body.is_empty());
 
-            let mut channels = 5_u32.to_le_bytes().to_vec();
+            let mut channels = 6_u32.to_le_bytes().to_vec();
+            channels.extend_from_slice(&[ChannelType::Inputs as u8, 0]);
             channels.extend_from_slice(&[ChannelType::Display as u8, 0]);
             channels.extend_from_slice(&[ChannelType::Playback as u8, 0]);
             channels.extend_from_slice(&[ChannelType::Record as u8, 0]);
@@ -4076,6 +4100,7 @@ mod tests {
         });
 
         let mut options = ConnectOptions::new("127.0.0.1", port, TicketSecret::new("test-ticket"));
+        options.disabled_channels.push(ChannelType::Inputs);
         options.subscriptions.playback = false;
         options.subscriptions.record = false;
         options.subscriptions.usbredir = false;

@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.16)
+project(oxide-spice-scanout LANGUAGES C)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(EPOXY REQUIRED IMPORTED_TARGET epoxy)
+add_library(oxide-spice-scanout STATIC scanout.c)
+target_link_libraries(oxide-spice-scanout PUBLIC PkgConfig::EPOXY)
+install(TARGETS oxide-spice-scanout ARCHIVE DESTINATION lib)
+install(FILES scanout.h DESTINATION include/oxide-spice)

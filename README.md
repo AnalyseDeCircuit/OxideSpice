@@ -151,9 +151,7 @@ helper version, target triple, and complete compiled capability list before it a
 reads Ticket and SASL credentials. Host adapters should depend on `oxide-spice-helper-protocol`
 rather than duplicating the wire structures.
 
-The stdio helper disables GL scanout because stdin/stdout cannot carry DMA-BUF file descriptors.
-Applications that need zero-copy scanout can use the client API directly or provide an explicit
-Unix descriptor side channel.
+Linux viewers can receive local DMA-BUFs through the helper and acknowledge draws after the GPU is finished. TCP sessions continue to use canvas frames. See the [helper IPC guide](docs/helper-ipc.md#local-gpu-and-media) for EGL import, optional GStreamer decoding and the software smartcard companion.
 
 See the [helper IPC contract](docs/helper-ipc.md) for framing, limits, ordering, and request/event
 semantics.

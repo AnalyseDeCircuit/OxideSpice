@@ -44,7 +44,12 @@ pub enum VideoDecodeError {
     Cancelled,
 }
 
+#[cfg(feature = "video-gstreamer")]
+mod gst_backend;
+
 enum DecoderBackend {
+    #[cfg(feature = "video-gstreamer")]
+    Hardware(gst_backend::Decoder),
     Mjpeg,
     #[cfg(feature = "video-vpx")]
     Vpx(vpx_rs::Decoder),
@@ -79,6 +84,13 @@ impl SpiceVideoDecoder {
             return Err(VideoDecodeError::Initialization(
                 "zero initial dimensions".to_owned(),
             ));
+        }
+        #[cfg(feature = "video-gstreamer")]
+        if let Some(hw) = gst_backend::Decoder::open(codec, initial_width, initial_height) {
+            return Ok(Self {
+                codec,
+                backend: DecoderBackend::Hardware(hw),
+            });
         }
         let backend = match codec {
             SpiceVideoCodec::Mjpeg => DecoderBackend::Mjpeg,
@@ -115,6 +127,21 @@ impl SpiceVideoDecoder {
         Ok(Self { codec, backend })
     }
 
+    pub fn set_packet_time(&mut self, time: u32) {
+        #[cfg(feature = "video-gstreamer")]
+        if let DecoderBackend::Hardware(hw) = &mut self.backend {
+            hw.input_time = time;
+        }
+        let _ = time;
+    }
+    pub fn output_time(&self, current: u32) -> u32 {
+        #[cfg(feature = "video-gstreamer")]
+        if let DecoderBackend::Hardware(hw) = &self.backend {
+            return hw.output_time;
+        }
+        current
+    }
+
     /// Decodes one complete SPICE stream packet and returns the newest presentation frame.
     pub fn decode<F>(
         &mut self,
@@ -132,6 +159,10 @@ impl SpiceVideoDecoder {
         }
         validate_frame_bound(expected_width, expected_height, limits)?;
         let frame = match &mut self.backend {
+            #[cfg(feature = "video-gstreamer")]
+            DecoderBackend::Hardware(hw) => {
+                hw.decode(packet, expected_width, expected_height, limits, cancelled)?
+            }
             DecoderBackend::Mjpeg => {
                 let jpeg = decode_jpeg_with_cancel(
                     packet,

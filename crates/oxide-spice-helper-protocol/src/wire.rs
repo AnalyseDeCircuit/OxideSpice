@@ -50,6 +50,10 @@ impl Drop for HelperSecret {
     rename_all_fields = "camelCase"
 )]
 pub enum HelperEndpoint {
+    UnixScanout {
+        path: PathBuf,
+        receiver: PathBuf,
+    },
     ChannelPorts {
         host: String,
         port: u16,
@@ -78,6 +82,10 @@ pub enum HelperEndpoint {
     rename_all_fields = "camelCase"
 )]
 pub enum HelperTransportSecurity {
+    SystemTls {
+        server_name: String,
+        host_subject: Option<String>,
+    },
     TlsSubject {
         host_subject: String,
         root_certificates_der: Vec<Vec<u8>>,
@@ -159,10 +167,43 @@ pub struct HelperMigrationTarget {
     pub ticket: HelperSecret,
 }
 
+/// Keep subscriptions copyable while serializing the policy as channel names.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(from = "Vec<HelperSecureChannel>", into = "Vec<HelperSecureChannel>")]
+pub struct DisabledChannels(u16);
+impl From<Vec<HelperSecureChannel>> for DisabledChannels {
+    fn from(channels: Vec<HelperSecureChannel>) -> Self {
+        Self(
+            channels
+                .into_iter()
+                .fold(0, |bits, c| bits | (1u16 << (c as u8))),
+        )
+    }
+}
+impl From<DisabledChannels> for Vec<HelperSecureChannel> {
+    fn from(mask: DisabledChannels) -> Self {
+        use HelperSecureChannel::*;
+        [
+            Main, Display, Inputs, Cursor, Playback, Record, Tunnel, Smartcard, Usbredir, Port,
+            Webdav,
+        ]
+        .into_iter()
+        .filter(|&c| mask.0 & (1u16 << (c as u8)) != 0)
+        .collect()
+    }
+}
+impl DisabledChannels {
+    fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
+}
+
 /// Optional channel families the host will consume on this connection.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HelperChannelSubscriptions {
+    #[serde(skip_serializing_if = "DisabledChannels::is_empty")]
+    pub disabled: DisabledChannels,
     pub playback: bool,
     pub record: bool,
     pub usbredir: bool,
@@ -328,6 +369,9 @@ pub struct HelperMonitor {
     rename_all_fields = "camelCase"
 )]
 pub enum HelperRequest {
+    GlDrawDone {
+        frame_id: u64,
+    },
     MigrationTicket {
         request_id: u64,
         target: Option<HelperMigrationTarget>,
@@ -417,15 +461,26 @@ pub enum HelperRequest {
         timestamp_ms: u32,
         pcm_s16le: Vec<u8>,
     },
+    WatchNativeDevices {
+        auto_redirect_filter: Option<String>,
+    },
     ListNativeDevices,
     StartWebDav {
         channel_id: u8,
         root: PathBuf,
         read_only: bool,
     },
+    StopUsbRedirection {
+        channel_id: u8,
+    },
     StartUsbRedirection {
         channel_id: u8,
         device: HelperUsbDeviceIdentity,
+    },
+    StartSoftwareSmartcard {
+        channel_id: u8,
+        database: PathBuf,
+        certificates: [String; 3],
     },
     StartSmartcardRedirection {
         channel_id: u8,
@@ -526,6 +581,10 @@ impl fmt::Debug for HelperRequest {
                 .debug_struct("RecordBegin")
                 .field("channel_id", channel_id)
                 .finish(),
+            Self::WatchNativeDevices { .. } => formatter.write_str("WatchNativeDevices"),
+            Self::GlDrawDone { frame_id } => {
+                formatter.debug_tuple("GlDrawDone").field(frame_id).finish()
+            }
             Self::ListNativeDevices => formatter.write_str("ListNativeDevices"),
             Self::StartWebDav {
                 channel_id,
@@ -537,11 +596,19 @@ impl fmt::Debug for HelperRequest {
                 .field("root", root)
                 .field("read_only", read_only)
                 .finish(),
+            Self::StopUsbRedirection { channel_id } => formatter
+                .debug_tuple("StopUsbRedirection")
+                .field(channel_id)
+                .finish(),
             Self::StartUsbRedirection { channel_id, device } => formatter
                 .debug_struct("StartUsbRedirection")
                 .field("channel_id", channel_id)
                 .field("device", device)
                 .finish(),
+            Self::StartSoftwareSmartcard { channel_id, .. } => formatter
+                .debug_struct("StartSoftwareSmartcard")
+                .field("channel_id", channel_id)
+                .finish_non_exhaustive(),
             Self::StartSmartcardRedirection {
                 channel_id,
                 display_name,
@@ -715,6 +782,8 @@ pub enum HelperEvent {
         monitors: Vec<HelperTopologyMonitor>,
     },
     Frame {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        multimedia_time: Option<u32>,
         connection_generation: u64,
         graphics_epoch: u64,
         display_channel_id: u8,
@@ -893,6 +962,8 @@ enum InitialRequest {
 enum BinaryEventHeader {
     #[serde(rename = "frameBinary")]
     Frame {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        multimedia_time: Option<u32>,
         connection_generation: u64,
         graphics_epoch: u64,
         display_channel_id: u8,
@@ -1092,6 +1163,7 @@ pub fn write_request(
 pub fn write_event(writer: &mut impl Write, event: &HelperEvent) -> Result<(), HelperIpcError> {
     match event {
         HelperEvent::Frame {
+            multimedia_time,
             connection_generation,
             graphics_epoch,
             display_channel_id,
@@ -1105,6 +1177,7 @@ pub fn write_event(writer: &mut impl Write, event: &HelperEvent) -> Result<(), H
         } => write_binary(
             writer,
             &BinaryEventHeader::Frame {
+                multimedia_time: *multimedia_time,
                 connection_generation: *connection_generation,
                 graphics_epoch: *graphics_epoch,
                 display_channel_id: *display_channel_id,
@@ -1219,6 +1292,7 @@ pub fn read_event(reader: &mut impl BufRead) -> Result<Option<HelperEvent>, Help
     let payload = read_payload(reader, payload_len)?;
     Ok(Some(match header {
         BinaryEventHeader::Frame {
+            multimedia_time,
             connection_generation,
             graphics_epoch,
             display_channel_id,
@@ -1235,6 +1309,7 @@ pub fn read_event(reader: &mut impl BufRead) -> Result<Option<HelperEvent>, Help
                 return Err(HelperIpcError::InvalidBinaryPayload);
             }
             HelperEvent::Frame {
+                multimedia_time,
                 connection_generation,
                 graphics_epoch,
                 display_channel_id,
@@ -1489,6 +1564,7 @@ mod tests {
     #[test]
     fn binary_frame_event_round_trips_with_exact_region_size() {
         let event = HelperEvent::Frame {
+            multimedia_time: Some(42),
             connection_generation: 1,
             graphics_epoch: 2,
             display_channel_id: 0,
@@ -1510,11 +1586,18 @@ mod tests {
         let decoded = read_event(&mut Cursor::new(wire))
             .expect("decode frame event")
             .expect("event exists");
-        let HelperEvent::Frame { rect, pixels, .. } = decoded else {
+        let HelperEvent::Frame {
+            rect,
+            pixels,
+            multimedia_time,
+            ..
+        } = decoded
+        else {
             panic!("unexpected event type");
         };
         assert_eq!(rect.width, 2);
-        assert_eq!(pixels.len(), 8);
+        assert_eq!(multimedia_time, Some(42));
+        assert_eq!(pixels, [1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
     #[test]
