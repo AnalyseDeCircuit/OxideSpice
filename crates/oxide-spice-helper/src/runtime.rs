@@ -87,7 +87,7 @@ struct SessionResources {
     port_channel_ids: Vec<u8>,
     #[cfg(feature = "usbredir")]
     usb_slots: HashMap<u8, crate::usbredir::Slot>,
-    virtual_cdrom_stops: HashMap<u8, tokio::sync::watch::Sender<bool>>,
+    virtual_cdrom_senders: HashMap<u8, mpsc::Sender<crate::usb_cdrom::VirtualCdromCommand>>,
     _usbredir_channels: Vec<UsbRedirChannel>,
     _smartcard_channels: Vec<SmartcardChannel>,
     _port_channels: Vec<oxide_spice_client::PortChannel>,
@@ -861,7 +861,7 @@ fn take_session_resources(mut session: Session) -> SessionResources {
         port_channel_ids,
         #[cfg(feature = "usbredir")]
         usb_slots: HashMap::new(),
-        virtual_cdrom_stops: HashMap::new(),
+        virtual_cdrom_senders: HashMap::new(),
         _usbredir_channels: usbredir_channels,
         _smartcard_channels: smartcard_channels,
         _port_channels: port_channels,
@@ -1378,13 +1378,13 @@ async fn handle_request(
             size,
         } => start_file_transfer(resources, events.clone(), transfer_id, file_name, size),
         HelperRequest::FileTransferData { transfer_id, data } => {
-            send_file_transfer_command(resources, transfer_id, FileTransferCommand::Data(data))
+            send_file_transfer_command(resources, events, transfer_id, FileTransferCommand::Data(data))
         }
         HelperRequest::FileTransferFinish { transfer_id } => {
-            send_file_transfer_command(resources, transfer_id, FileTransferCommand::Finish)
+            send_file_transfer_command(resources, events, transfer_id, FileTransferCommand::Finish)
         }
         HelperRequest::FileTransferCancel { transfer_id } => {
-            send_file_transfer_command(resources, transfer_id, FileTransferCommand::Cancel)
+            send_file_transfer_command(resources, events, transfer_id, FileTransferCommand::Cancel)
         }
         HelperRequest::PortWrite { channel_id, data } => {
             send_port_command(resources, channel_id, HelperPortCommand::Write(data))
@@ -1491,33 +1491,58 @@ async fn handle_request(
             }
         }
         HelperRequest::StartVirtualCdrom { channel_id, path } => {
-            ensure_integration_task_capacity(resources).and_then(|()| {
-                let position = resources
-                    ._usbredir_channels
-                    .iter()
-                    .position(|channel| channel.channel_id() == channel_id)
-                    .ok_or_else(|| {
-                        "unknown or already active USB redirection channel id".to_owned()
-                    })?;
-                let channel = resources._usbredir_channels.swap_remove(position);
-                let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-                resources.virtual_cdrom_stops.insert(channel_id, stop_tx);
-                resources.integration_tasks.spawn(async move {
-                    let result = crate::usb_cdrom::run_virtual_cdrom(channel, path, stop_rx)
+            if let Some(sender) = resources.virtual_cdrom_senders.get(&channel_id) {
+                sender
+                    .try_send(crate::usb_cdrom::VirtualCdromCommand::Mount(path))
+                    .map_err(|_| "virtual CD-ROM channel is busy or closed".to_owned())
+            } else {
+                ensure_integration_task_capacity(resources).and_then(|()| {
+                    let position = resources
+                        ._usbredir_channels
+                        .iter()
+                        .position(|channel| channel.channel_id() == channel_id)
+                        .ok_or_else(|| {
+                            "unknown or already active USB redirection channel id".to_owned()
+                        })?;
+                    let channel = resources._usbredir_channels.swap_remove(position);
+                    let (cmd_tx, cmd_rx) = mpsc::channel(8);
+                    let events_tx = events.clone();
+                    resources.virtual_cdrom_senders.insert(channel_id, cmd_tx);
+                    resources.integration_tasks.spawn(async move {
+                        let events_state = events_tx.clone();
+                        let result = crate::usb_cdrom::run_virtual_cdrom_channel(
+                            channel,
+                            path,
+                            cmd_rx,
+                            move |mounted_name| {
+                                let _ = events_state.send_control(HelperEvent::VirtualCdromState {
+                                    channel_id,
+                                    mounted_name,
+                                });
+                            },
+                        )
                         .await
                         .map_err(|error| error.to_string());
-                    IntegrationCompletion {
-                        context: format!("virtual CD-ROM channel {channel_id}"),
-                        result,
-                    }
-                });
-                Ok(())
-            })
+                        if result.is_err() {
+                            let _ = events_tx.send_control(HelperEvent::VirtualCdromState {
+                                channel_id,
+                                mounted_name: None,
+                            });
+                        }
+                        IntegrationCompletion {
+                            context: format!("virtual CD-ROM channel {channel_id}"),
+                            result,
+                        }
+                    });
+                    Ok(())
+                })
+            }
         }
         HelperRequest::StopVirtualCdrom { channel_id } => {
-            if let Some(stop) = resources.virtual_cdrom_stops.remove(&channel_id) {
-                let _ = stop.send(true);
-                Ok(())
+            if let Some(sender) = resources.virtual_cdrom_senders.get(&channel_id) {
+                sender
+                    .try_send(crate::usb_cdrom::VirtualCdromCommand::Eject)
+                    .map_err(|_| "virtual CD-ROM channel is busy or closed".to_owned())
             } else {
                 Err("USB channel has no active virtual CD-ROM".into())
             }
@@ -1633,17 +1658,23 @@ fn start_file_transfer(
 
 fn send_file_transfer_command(
     resources: &SessionResources,
+    events: &EventSender,
     transfer_id: u64,
     command: FileTransferCommand,
 ) -> Result<(), String> {
-    let sender = resources
-        .file_transfer_senders
-        .get(&transfer_id)
-        .ok_or_else(|| "unknown helper file-transfer id".to_owned())?;
-    sender.try_send(command).map_err(|error| match error {
-        mpsc::error::TrySendError::Full(_) => "file-transfer command queue is full".to_owned(),
-        mpsc::error::TrySendError::Closed(_) => "file-transfer task is closed".to_owned(),
-    })
+    if let Some(sender) = resources.file_transfer_senders.get(&transfer_id) {
+        match sender.try_send(command) {
+            Ok(()) => return Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                return Err("file-transfer command queue is full".to_owned());
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {}
+        }
+    }
+    // Late commands can race a terminal guest response. They belong to this
+    // transfer, not the SPICE connection or the next batch.
+    report_failed_transfer(events, transfer_id, 0);
+    Ok(())
 }
 
 async fn run_file_transfer(
@@ -1655,17 +1686,8 @@ async fn run_file_transfer(
 ) {
     let mut transfer = match agent.start_file_transfer(metadata).await {
         Ok(transfer) => transfer,
-        Err(error) => {
-            let _ = events.send_control(HelperEvent::Error {
-                category: HelperErrorCategory::Protocol,
-                message: format!("file transfer {transfer_id} failed to start: {error}"),
-            });
-            let _ = events.send_control(HelperEvent::FileTransferState {
-                transfer_id,
-                state: HelperFileTransferState::Failed,
-                accepted_bytes: 0,
-                failure: None,
-            });
+        Err(_) => {
+            report_failed_transfer(&events, transfer_id, 0);
             return;
         }
     };
@@ -1676,11 +1698,8 @@ async fn run_file_transfer(
             state = transfer.changed() => {
                 let state = match state {
                     Ok(state) => state,
-                    Err(error) => {
-                        let _ = events.send_control(HelperEvent::Error {
-                            category: HelperErrorCategory::Protocol,
-                            message: format!("file transfer {transfer_id} state failed: {error}"),
-                        });
+                    Err(_) => {
+                        report_failed_transfer(&events, transfer_id, accepted_bytes);
                         return;
                     }
                 };
@@ -1693,11 +1712,9 @@ async fn run_file_transfer(
             }
             command = commands.recv() => match command {
                 Some(FileTransferCommand::Data(data)) => {
-                    if let Err(error) = transfer.send_chunk(&data).await {
-                        let _ = events.send_control(HelperEvent::Error {
-                            category: HelperErrorCategory::Protocol,
-                            message: format!("file transfer {transfer_id} rejected data: {error}"),
-                        });
+                    if transfer.send_chunk(&data).await.is_err() {
+                        report_failed_transfer(&events, transfer_id, accepted_bytes);
+                        return;
                     }
                 }
                 Some(FileTransferCommand::Finish) => {
@@ -1711,21 +1728,13 @@ async fn run_file_transfer(
                                 &events,
                             );
                         }
-                        Err(error) => {
-                            let _ = events.send_control(HelperEvent::Error {
-                                category: HelperErrorCategory::Protocol,
-                                message: format!("file transfer {transfer_id} failed to finish: {error}"),
-                            });
-                        }
+                        Err(_) => report_failed_transfer(&events, transfer_id, accepted_bytes),
                     }
                     return;
                 }
                 Some(FileTransferCommand::Cancel) | None => {
-                    if let Err(error) = transfer.cancel().await {
-                        let _ = events.send_control(HelperEvent::Error {
-                            category: HelperErrorCategory::Protocol,
-                            message: format!("file transfer {transfer_id} failed to cancel: {error}"),
-                        });
+                    if transfer.cancel().await.is_err() {
+                        report_failed_transfer(&events, transfer_id, accepted_bytes);
                     } else {
                         let _ = events.send_control(HelperEvent::FileTransferState {
                             transfer_id,
@@ -1739,6 +1748,15 @@ async fn run_file_transfer(
             }
         }
     }
+}
+
+fn report_failed_transfer(events: &EventSender, transfer_id: u64, accepted_bytes: u64) {
+    let _ = events.send_control(HelperEvent::FileTransferState {
+        transfer_id,
+        state: HelperFileTransferState::Failed,
+        accepted_bytes,
+        failure: None,
+    });
 }
 
 fn file_transfer_accepted_bytes(state: FileTransferState, previous: u64) -> u64 {

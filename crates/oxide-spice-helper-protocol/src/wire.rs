@@ -1034,6 +1034,10 @@ pub enum HelperEvent {
         accepted_bytes: u64,
         failure: Option<HelperFileTransferFailure>,
     },
+    VirtualCdromState {
+        channel_id: u8,
+        mounted_name: Option<String>,
+    },
     Error {
         category: HelperErrorCategory,
         message: String,

@@ -714,6 +714,166 @@ pub async fn run_virtual_cdrom(
     Ok(())
 }
 
+pub(crate) enum VirtualCdromCommand {
+    Mount(PathBuf),
+    Eject,
+}
+
+fn iso_display_name(path: &Path) -> String {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("image.iso")
+        .to_string()
+}
+
+/// Runs a persistent virtual USB CD-ROM host on one `usbredir` channel so the
+/// channel can mount, eject, and remount ISO images without dropping the stream.
+pub(crate) async fn run_virtual_cdrom_channel<F>(
+    mut channel: UsbRedirChannel,
+    initial_path: PathBuf,
+    mut commands: tokio::sync::mpsc::Receiver<VirtualCdromCommand>,
+    on_state: F,
+) -> Result<(), VirtualCdromError>
+where
+    F: Fn(Option<String>) + Send,
+{
+    let local_caps = UsbRedirCapabilities::from_word(
+        (1 << usbredir_capability::CONNECT_DEVICE_VERSION)
+            | (1 << usbredir_capability::DEVICE_DISCONNECT_ACK)
+            | (1 << usbredir_capability::EP_INFO_MAX_PACKET_SIZE)
+            | (1 << usbredir_capability::IDS_64BIT)
+            | (1 << usbredir_capability::BULK_LENGTH_32BIT),
+    );
+    let hello = encode_usbredir_hello("OxideSpice-CDROM 0.1", local_caps)
+        .map_err(|err| VirtualCdromError::Protocol(err.to_string()))?;
+    channel.write(&hello).await?;
+
+    let mut decoder = UsbRedirStreamDecoder::new(local_caps);
+    let mut packets = Vec::new();
+    let mut hello_done = false;
+    let mut connected = false;
+    let mut awaiting_disconnect_ack = false;
+    let mut peer_caps = UsbRedirCapabilities::default();
+    let mut active: Option<(String, VirtualCdromDevice)> = None;
+    let mut pending_mount: Option<(String, VirtualCdromDevice)> =
+        match VirtualCdromDevice::open(&initial_path) {
+            Ok(dev) => Some((iso_display_name(&initial_path), dev)),
+            Err(_) => {
+                on_state(None);
+                None
+            }
+        };
+
+    loop {
+        if hello_done
+            && !connected
+            && !awaiting_disconnect_ack
+            && let Some((name, dev)) = pending_mount.take()
+        {
+            let wide_ids = decoder.uses_64_bit_ids();
+            send_connect_sequence(&channel, peer_caps, wide_ids).await?;
+            active = Some((name.clone(), dev));
+            connected = true;
+            on_state(Some(name));
+        }
+
+        tokio::select! {
+            cmd = commands.recv() => {
+                match cmd {
+                    None => break,
+                    Some(VirtualCdromCommand::Eject) => {
+                        pending_mount = None;
+                        if connected {
+                            let wide_ids = decoder.uses_64_bit_ids();
+                            if let Ok(disconnect) = encode_usbredir_packet(
+                                USB_REDIR_DEVICE_DISCONNECT,
+                                0,
+                                &[],
+                                wide_ids,
+                            ) {
+                                channel.write(&disconnect).await?;
+                            }
+                            connected = false;
+                            active = None;
+                            awaiting_disconnect_ack =
+                                peer_caps.contains(usbredir_capability::DEVICE_DISCONNECT_ACK);
+                        }
+                        on_state(None);
+                    }
+                    Some(VirtualCdromCommand::Mount(path)) => {
+                        match VirtualCdromDevice::open(&path) {
+                            Ok(dev) => {
+                                pending_mount = Some((iso_display_name(&path), dev));
+                                if connected {
+                                    let wide_ids = decoder.uses_64_bit_ids();
+                                    if let Ok(disconnect) = encode_usbredir_packet(
+                                        USB_REDIR_DEVICE_DISCONNECT,
+                                        0,
+                                        &[],
+                                        wide_ids,
+                                    ) {
+                                        channel.write(&disconnect).await?;
+                                    }
+                                    connected = false;
+                                    active = None;
+                                    awaiting_disconnect_ack = peer_caps
+                                        .contains(usbredir_capability::DEVICE_DISCONNECT_ACK);
+                                }
+                            }
+                            Err(_) => {
+                                // Report current actual mount state instead of claiming the failed ISO mounted.
+                                on_state(active.as_ref().map(|(n, _)| n.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+            inbound = channel.next() => {
+                let chunk = inbound?;
+                decoder
+                    .push_bytes(&chunk.bytes, &mut packets)
+                    .map_err(|err| VirtualCdromError::Protocol(err.to_string()))?;
+                let wide_ids = decoder.uses_64_bit_ids();
+                for packet in packets.drain(..) {
+                    if packet.packet_type == USBREDIR_PACKET_HELLO {
+                        peer_caps = UsbRedirCapabilities::from_word(
+                            decoder
+                                .peer_hello()
+                                .and_then(|h| h.capabilities.first().copied())
+                                .unwrap_or(0),
+                        );
+                        hello_done = true;
+                        continue;
+                    }
+                    if packet.packet_type == USB_REDIR_DEVICE_DISCONNECT_ACK {
+                        awaiting_disconnect_ack = false;
+                        continue;
+                    }
+                    if let Some((_, ref mut device)) = active
+                        && let Some(reply) = handle_usbredir_packet(
+                            device,
+                            &packet,
+                            peer_caps,
+                            wide_ids,
+                        )?
+                    {
+                        channel.write(&reply).await?;
+                    }
+                }
+            }
+        }
+    }
+
+    if connected {
+        let wide_ids = decoder.uses_64_bit_ids();
+        if let Ok(disconnect) = encode_usbredir_packet(USB_REDIR_DEVICE_DISCONNECT, 0, &[], wide_ids)
+        {
+            let _ = channel.write(&disconnect).await;
+        }
+    }
+    Ok(())
+}
+
 async fn send_connect_sequence(
     channel: &UsbRedirChannel,
     peer_caps: UsbRedirCapabilities,
