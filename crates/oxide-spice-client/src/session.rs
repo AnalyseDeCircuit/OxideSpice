@@ -33,8 +33,8 @@ use crate::channel::{
 use crate::cursor::{CursorEvents, CursorState, cursor_events, run_cursor};
 use crate::display::{
     DisplayQualityPreferences, DisplaySender, DisplayTaskContext, FrameEvent, FrameReceiver,
-    display_updates, glz_window, image_decode_slots, initialize_display_channel, next_frame,
-    run_display, surface_budget,
+    FrameSender, frame_updates, glz_window, image_decode_slots, initialize_display_channel,
+    next_frame, run_display, surface_budget,
 };
 use crate::display::{DisplayTopology, DisplayTopologyEvents, topology_events};
 #[cfg(unix)]
@@ -129,7 +129,7 @@ struct LinkedPort {
 struct SupervisorSignals {
     cancel_sender: watch::Sender<bool>,
     cancel_receiver: watch::Receiver<bool>,
-    frame_sender: DisplaySender<FrameEvent>,
+    frame_sender: FrameSender,
     topology_sender: DisplaySender<DisplayTopology>,
     mouse_mode_sender: watch::Sender<MouseMode>,
     mouse_mode_receiver: watch::Receiver<MouseMode>,
@@ -458,9 +458,12 @@ impl MigrationManager {
         connection_id: u32,
         spec: &MigrationChannelSpec,
     ) -> Result<Channel<BoxedStream>, ClientError> {
-        let transport =
-            connect_transport(options, spec.identity.channel_type, spec.identity.channel_id)
-                .await?;
+        let transport = connect_transport(
+            options,
+            spec.identity.channel_type,
+            spec.identity.channel_id,
+        )
+        .await?;
         let mut channel = timeout(
             options.handshake_timeout,
             link_connected_transport(
@@ -1300,7 +1303,7 @@ impl Session {
         let (quality_preferences_sender, quality_preferences_receiver) =
             watch::channel(options.display_preferences.clone());
         let (cancel_sender, cancel_receiver) = watch::channel(false);
-        let (frame_sender, frame_receiver) = display_updates();
+        let (frame_sender, frame_receiver) = frame_updates();
         #[cfg(unix)]
         let (gl_frame_sender, gl_frame_events) = gl_frame_events();
         let (topology_sender, topology_events) = topology_events();
@@ -1648,78 +1651,73 @@ async fn connect_transport(
         })??,
         endpoint @ (ConnectionEndpoint::Tcp { .. }
         | ConnectionEndpoint::HttpConnect { .. }
-        | ConnectionEndpoint::ChannelPorts { .. }) => {
-            timeout(options.connect_timeout, async {
-                match endpoint {
-                    ConnectionEndpoint::ChannelPorts {
-                        host,
-                        port,
-                        tls_port,
-                        secure_channels,
-                    } => {
-                        let port = if secure_channels.contains(&channel) {
-                            *tls_port
-                        } else {
-                            *port
-                        };
-                        let stream = TcpStream::connect((host.as_str(), port)).await?;
-                        Ok::<BoxedStream, ClientError>(Box::pin(stream))
-                    }
-                    ConnectionEndpoint::Tcp { host, port } => {
-                        let stream = TcpStream::connect((host.as_str(), *port)).await?;
-                        Ok::<BoxedStream, ClientError>(Box::pin(stream))
-                    }
-                    ConnectionEndpoint::HttpConnect {
-                        proxy_host,
-                        proxy_port,
-                        target,
-                        tls_port,
-                    } => {
-                        let stream =
-                            TcpStream::connect((proxy_host.as_str(), *proxy_port)).await?;
-                        #[cfg(feature = "tls-ring")]
-                        let mut proxy_stream: BoxedStream =
-                            if let Some(proxy_tls) = &options.proxy_tls_config {
-                                let server_name =
-                                    tokio_rustls::rustls::pki_types::ServerName::try_from(
-                                        proxy_host.clone(),
-                                    )
-                                    .map_err(|_| {
-                                        ClientError::Configuration("invalid HTTPS proxy host")
-                                    })?;
-                                let connector = tokio_rustls::TlsConnector::from(proxy_tls.clone());
-                                let tls_stream = connector
-                                    .connect(server_name, stream)
-                                    .await
-                                    .map_err(|error| ClientError::Tls(error.to_string()))?;
-                                Box::pin(tls_stream)
-                            } else {
-                                Box::pin(stream)
-                            };
-                        #[cfg(not(feature = "tls-ring"))]
-                        let mut proxy_stream: BoxedStream = Box::pin(stream);
-                        crate::proxy::connect(
-                            &mut proxy_stream,
-                            target.expose(),
-                            *tls_port,
-                            options.proxy_credentials.as_ref(),
-                        )
-                        .await?;
-                        Ok(proxy_stream)
-                    }
-                    #[cfg(unix)]
-                    ConnectionEndpoint::Unix { .. } => unreachable!(),
-                    ConnectionEndpoint::Custom(_) => unreachable!(),
+        | ConnectionEndpoint::ChannelPorts { .. }) => timeout(options.connect_timeout, async {
+            match endpoint {
+                ConnectionEndpoint::ChannelPorts {
+                    host,
+                    port,
+                    tls_port,
+                    secure_channels,
+                } => {
+                    let port = if secure_channels.contains(&channel) {
+                        *tls_port
+                    } else {
+                        *port
+                    };
+                    let stream = TcpStream::connect((host.as_str(), port)).await?;
+                    Ok::<BoxedStream, ClientError>(Box::pin(stream))
                 }
-            })
-            .await
-            .map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "SPICE TCP connection timed out",
-                )
-            })??
-        }
+                ConnectionEndpoint::Tcp { host, port } => {
+                    let stream = TcpStream::connect((host.as_str(), *port)).await?;
+                    Ok::<BoxedStream, ClientError>(Box::pin(stream))
+                }
+                ConnectionEndpoint::HttpConnect {
+                    proxy_host,
+                    proxy_port,
+                    target,
+                    tls_port,
+                } => {
+                    let stream = TcpStream::connect((proxy_host.as_str(), *proxy_port)).await?;
+                    #[cfg(feature = "tls-ring")]
+                    let mut proxy_stream: BoxedStream = if let Some(proxy_tls) =
+                        &options.proxy_tls_config
+                    {
+                        let server_name = tokio_rustls::rustls::pki_types::ServerName::try_from(
+                            proxy_host.clone(),
+                        )
+                        .map_err(|_| ClientError::Configuration("invalid HTTPS proxy host"))?;
+                        let connector = tokio_rustls::TlsConnector::from(proxy_tls.clone());
+                        let tls_stream = connector
+                            .connect(server_name, stream)
+                            .await
+                            .map_err(|error| ClientError::Tls(error.to_string()))?;
+                        Box::pin(tls_stream)
+                    } else {
+                        Box::pin(stream)
+                    };
+                    #[cfg(not(feature = "tls-ring"))]
+                    let mut proxy_stream: BoxedStream = Box::pin(stream);
+                    crate::proxy::connect(
+                        &mut proxy_stream,
+                        target.expose(),
+                        *tls_port,
+                        options.proxy_credentials.as_ref(),
+                    )
+                    .await?;
+                    Ok(proxy_stream)
+                }
+                #[cfg(unix)]
+                ConnectionEndpoint::Unix { .. } => unreachable!(),
+                ConnectionEndpoint::Custom(_) => unreachable!(),
+            }
+        })
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "SPICE TCP connection timed out",
+            )
+        })??,
         #[cfg(unix)]
         ConnectionEndpoint::Unix { path } => {
             if !matches!(options.transport_security, TransportSecurity::Plain) {

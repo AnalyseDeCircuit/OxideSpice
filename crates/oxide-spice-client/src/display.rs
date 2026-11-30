@@ -1,7 +1,9 @@
 //! Display surface ownership and bounded frame notifications.
 mod canvas;
 mod updates;
-pub(crate) use updates::{DisplayReceiver, DisplaySender, display_updates};
+pub(crate) use updates::{
+    DisplayReceiver, DisplaySender, FrameReceiver, FrameSender, display_updates, frame_updates,
+};
 
 use std::collections::HashMap;
 #[cfg(unix)]
@@ -137,6 +139,32 @@ impl SurfaceHandle {
 
     pub const fn is_primary(&self) -> bool {
         self.is_primary
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_for_test(
+        display_channel_id: u8,
+        surface_id: u32,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        let budget = surface_budget();
+        let data = SurfaceData {
+            width,
+            height,
+            format: SurfaceFormat::Xrgb32,
+            pixels: Vec::new(),
+            budget,
+            allocated_bytes: 0,
+        };
+        Self {
+            display_channel_id,
+            surface_id,
+            width,
+            height,
+            is_primary: true,
+            inner: Arc::new(RwLock::new(data)),
+        }
     }
 
     /// Copies the current full surface under an asynchronous, bounded-duration read lock.
@@ -347,9 +375,6 @@ pub(crate) fn topology_events() -> (DisplaySender<DisplayTopology>, DisplayTopol
     let (sender, receiver) = display_updates();
     (sender, DisplayTopologyEvents { receiver })
 }
-
-/// Receives latest-only frame notifications while the surface retains all applied updates.
-pub(crate) type FrameReceiver = DisplayReceiver<FrameEvent>;
 
 /// Waits for the next surface change without allocating or copying frame pixels.
 pub(crate) async fn next_frame(receiver: &mut FrameReceiver) -> Result<FrameEvent, ClientError> {
@@ -2071,7 +2096,7 @@ impl Default for DisplayQualityPreferences {
 pub(crate) struct DisplayTaskContext {
     pub connection_generation: u64,
     pub display_channel_id: u8,
-    pub frame_sender: DisplaySender<FrameEvent>,
+    pub frame_sender: FrameSender,
     pub topology_sender: DisplaySender<DisplayTopology>,
     pub surface_budget: Arc<SurfaceBudget>,
     pub image_decode_slots: Arc<Semaphore>,
@@ -3096,7 +3121,7 @@ fn surface_for_update(
 
 /// Replaces the latest notification; the shared surface preserves all intermediate updates.
 fn notify_surface(
-    sender: &DisplaySender<FrameEvent>,
+    sender: &FrameSender,
     connection_generation: u64,
     graphics_epoch: u64,
     surface_id: u32,
@@ -3115,7 +3140,7 @@ fn notify_surface(
 }
 fn notify_surface_at(
     multimedia_time: Option<u32>,
-    sender: &DisplaySender<FrameEvent>,
+    sender: &FrameSender,
     connection_generation: u64,
     graphics_epoch: u64,
     surface_id: u32,
@@ -3134,7 +3159,7 @@ fn notify_surface_at(
             display_channel_id: surface.display_channel_id,
             surface_id,
             dirty,
-            full_refresh_required: true,
+            full_refresh_required: false,
             surface,
         },
     );
