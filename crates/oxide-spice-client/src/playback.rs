@@ -136,6 +136,15 @@ impl PlaybackChannel {
             .map_err(|_| ClientError::TaskTerminated)?;
         Ok(*self.state.borrow_and_update())
     }
+
+    /// Waits until the channel publishes updated gain, mute, or latency settings.
+    pub async fn audio_settings_changed(&mut self) -> Result<PlaybackAudioSettings, ClientError> {
+        self.audio_settings
+            .changed()
+            .await
+            .map_err(|_| ClientError::TaskTerminated)?;
+        Ok(self.audio_settings.borrow_and_update().clone())
+    }
 }
 
 /// One owned raw PCM packet ready for a host audio adapter.

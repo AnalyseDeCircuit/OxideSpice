@@ -1,17 +1,19 @@
 //! Single-owner stdout delivery with coalescible frame backpressure.
 
 use std::collections::VecDeque;
-use std::io;
+use std::io::{self, BufWriter};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
 
-use oxide_spice_helper_protocol::{HelperEvent, HelperIpcError, write_event};
+use oxide_spice_helper_protocol::{HelperEvent, HelperIpcError, HelperRect, write_event};
 
 const EVENT_QUEUE_CAPACITY: usize = 64;
+const STDOUT_BUFFER_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
 pub(crate) struct EventSender {
     shared: Arc<(Mutex<EventQueue>, Condvar)>,
+    async_wake: Option<Arc<tokio::sync::Notify>>,
 }
 
 pub(crate) struct EventWriter {
@@ -43,9 +45,37 @@ impl EventWriter {
             .name("oxide-spice-event-writer".to_owned())
             .spawn(move || write_stdout_events(thread_shared))?;
         Ok(Self {
-            sender: EventSender { shared },
+            sender: EventSender {
+                shared,
+                async_wake: None,
+            },
             thread: Some(thread),
         })
+    }
+
+    /// Delivers coalesced helper events directly into an in-process channel
+    /// without JSON header encoding or OS pipe copies.
+    pub(crate) fn channel(
+        tx: tokio::sync::mpsc::Sender<HelperEvent>,
+    ) -> (
+        EventSender,
+        impl Future<Output = Result<(), HelperIpcError>>,
+    ) {
+        let shared = Arc::new((
+            Mutex::new(EventQueue {
+                events: VecDeque::new(),
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let wake = Arc::new(tokio::sync::Notify::new());
+        (
+            EventSender {
+                shared: shared.clone(),
+                async_wake: Some(wake.clone()),
+            },
+            forward_channel_events(shared, wake, tx),
+        )
     }
 
     pub(crate) fn sender(&self) -> EventSender {
@@ -84,7 +114,11 @@ impl EventSender {
             event,
             written: None,
         });
-        wake.notify_one();
+        if let Some(w) = &self.async_wake {
+            w.notify_one();
+        } else {
+            wake.notify_one();
+        }
         Ok(())
     }
 
@@ -105,7 +139,11 @@ impl EventSender {
             event,
             written: Some(written),
         });
-        wake.notify_one();
+        if let Some(w) = &self.async_wake {
+            w.notify_one();
+        } else {
+            wake.notify_one();
+        }
         drop(queue);
         receipt.recv().map_err(|_| {
             HelperIpcError::Io(std::io::Error::new(
@@ -115,10 +153,44 @@ impl EventSender {
         })
     }
 
-    pub(crate) fn has_pending_frame(&self) -> Result<bool, HelperIpcError> {
+    /// Returns the dirty region and full-refresh flag of the newest coalescible
+    /// pending frame for the given surface (stopping at any control barrier).
+    pub(crate) fn pending_surface_frame(
+        &self,
+        connection_generation: u64,
+        graphics_epoch: u64,
+        display_channel_id: u8,
+        surface_id: u32,
+    ) -> Result<Option<(HelperRect, bool)>, HelperIpcError> {
         let (queue, _) = &*self.shared;
         let queue = queue.lock().map_err(|_| poisoned_queue_error())?;
-        Ok(queue.events.iter().any(|queued| is_frame(&queued.event)))
+        let found = queue
+            .events
+            .iter()
+            .rev()
+            .take_while(|queued| queued.written.is_none() && is_frame(&queued.event))
+            .find_map(|queued| match &queued.event {
+                HelperEvent::Frame {
+                    connection_generation: old_generation,
+                    graphics_epoch: old_epoch,
+                    display_channel_id: old_channel,
+                    surface_id: old_surface,
+                    rect,
+                    full_refresh,
+                    ..
+                } if (*old_generation, *old_epoch, *old_channel, *old_surface)
+                    == (
+                        connection_generation,
+                        graphics_epoch,
+                        display_channel_id,
+                        surface_id,
+                    ) =>
+                {
+                    Some((*rect, *full_refresh))
+                }
+                _ => None,
+            });
+        Ok(found)
     }
 
     pub(crate) fn send_frame(&self, event: HelperEvent) -> Result<(), HelperIpcError> {
@@ -149,22 +221,30 @@ impl EventSender {
                 written: None,
             });
         }
-        wake.notify_one();
+        if let Some(w) = &self.async_wake {
+            w.notify_one();
+        } else {
+            wake.notify_one();
+        }
         Ok(())
     }
 
-    fn close(&self) -> Result<(), HelperIpcError> {
+    pub(crate) fn close(&self) -> Result<(), HelperIpcError> {
         let (queue, wake) = &*self.shared;
         let mut queue = queue.lock().map_err(|_| poisoned_queue_error())?;
         queue.closed = true;
-        wake.notify_all();
+        if let Some(w) = &self.async_wake {
+            w.notify_one();
+        } else {
+            wake.notify_all();
+        }
         Ok(())
     }
 }
 
 fn write_stdout_events(shared: Arc<(Mutex<EventQueue>, Condvar)>) -> Result<(), HelperIpcError> {
     let stdout = io::stdout();
-    let mut stdout = stdout.lock();
+    let mut stdout = BufWriter::with_capacity(STDOUT_BUFFER_BYTES, stdout.lock());
     loop {
         let queued = {
             let (queue, wake) = &*shared;
@@ -179,16 +259,56 @@ fn write_stdout_events(shared: Arc<(Mutex<EventQueue>, Condvar)>) -> Result<(), 
             }
         };
         write_event(&mut stdout, &queued.event)?;
-        use std::io::Write;
-        stdout.flush()?;
         if let Some(written) = queued.written {
             let _ = written.send(());
         }
     }
 }
 
+async fn forward_channel_events(
+    shared: Arc<(Mutex<EventQueue>, Condvar)>,
+    wake: Arc<tokio::sync::Notify>,
+    tx: tokio::sync::mpsc::Sender<HelperEvent>,
+) -> Result<(), HelperIpcError> {
+    loop {
+        let queued = {
+            let mut q = shared.0.lock().map_err(|_| poisoned_queue_error())?;
+            if q.closed && q.events.is_empty() {
+                return Ok(());
+            }
+            q.events.pop_front()
+        };
+        if let Some(queued) = queued {
+            tx.send(queued.event)
+                .await
+                .map_err(|_| closed_queue_error())?;
+        } else {
+            tokio::select! { _=wake.notified()=>(),_=tx.closed()=>return Err(closed_queue_error()) }
+        }
+    }
+}
+
 fn is_frame(event: &HelperEvent) -> bool {
     matches!(event, HelperEvent::Frame { .. })
+}
+
+fn rect_contains(outer: HelperRect, inner: HelperRect) -> bool {
+    let Some(outer_right) = outer.x.checked_add(outer.width) else {
+        return false;
+    };
+    let Some(outer_bottom) = outer.y.checked_add(outer.height) else {
+        return false;
+    };
+    let Some(inner_right) = inner.x.checked_add(inner.width) else {
+        return false;
+    };
+    let Some(inner_bottom) = inner.y.checked_add(inner.height) else {
+        return false;
+    };
+    outer.x <= inner.x
+        && outer.y <= inner.y
+        && outer_right >= inner_right
+        && outer_bottom >= inner_bottom
 }
 
 fn replaces_frame(previous: &HelperEvent, incoming: &HelperEvent) -> bool {
@@ -199,6 +319,8 @@ fn replaces_frame(previous: &HelperEvent, incoming: &HelperEvent) -> bool {
                 graphics_epoch: old_epoch,
                 display_channel_id: old_channel,
                 surface_id: old_surface,
+                rect: old_rect,
+                full_refresh: old_full,
                 ..
             },
             HelperEvent::Frame {
@@ -206,7 +328,8 @@ fn replaces_frame(previous: &HelperEvent, incoming: &HelperEvent) -> bool {
                 graphics_epoch,
                 display_channel_id,
                 surface_id,
-                full_refresh: true,
+                rect,
+                full_refresh,
                 ..
             },
         ) => {
@@ -217,6 +340,7 @@ fn replaces_frame(previous: &HelperEvent, incoming: &HelperEvent) -> bool {
                     display_channel_id,
                     surface_id,
                 )
+                && (*full_refresh || (!*old_full && rect_contains(*rect, *old_rect)))
         }
         _ => false,
     }
@@ -252,6 +376,7 @@ mod tests {
             Condvar::new(),
         ));
         let broker = crate::migration::TicketBroker::new(EventSender {
+            async_wake: None,
             shared: shared.clone(),
         });
         let d = MigrationDestination {
@@ -303,6 +428,7 @@ mod tests {
             Condvar::new(),
         ));
         let sender = EventSender {
+            async_wake: None,
             shared: shared.clone(),
         };
         let frame = |channel, pixel| HelperEvent::Frame {
@@ -350,5 +476,62 @@ mod tests {
             actual,
             vec![Some((0, 30)), Some((1, 20)), None, Some((0, 40))]
         );
+    }
+
+    #[test]
+    fn coalesces_partial_frame_only_when_incoming_rect_covers_pending_rect() {
+        let shared = Arc::new((
+            Mutex::new(EventQueue {
+                events: VecDeque::new(),
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let sender = EventSender {
+            async_wake: None,
+            shared: shared.clone(),
+        };
+        let partial = |rect: HelperRect, tag: u8| HelperEvent::Frame {
+            multimedia_time: None,
+            connection_generation: 1,
+            graphics_epoch: 1,
+            display_channel_id: 0,
+            surface_id: 0,
+            surface_width: 100,
+            surface_height: 100,
+            rect,
+            full_refresh: false,
+            format: HelperPixelFormat::Rgba8,
+            pixels: vec![tag; (rect.width * rect.height * 4) as usize],
+        };
+        let small = HelperRect {
+            x: 10,
+            y: 10,
+            width: 4,
+            height: 4,
+        };
+        let superset = HelperRect {
+            x: 8,
+            y: 8,
+            width: 12,
+            height: 12,
+        };
+        let disjoint = HelperRect {
+            x: 50,
+            y: 50,
+            width: 4,
+            height: 4,
+        };
+        sender.send_frame(partial(small, 1)).unwrap();
+        assert_eq!(
+            sender.pending_surface_frame(1, 1, 0, 0).unwrap(),
+            Some((small, false))
+        );
+        // Superset dirty rect coalesces in place instead of forcing full-screen snapshot.
+        sender.send_frame(partial(superset, 2)).unwrap();
+        assert_eq!(shared.0.lock().unwrap().events.len(), 1);
+        // Disjoint partial frame must not discard the earlier pending dirty region.
+        sender.send_frame(partial(disjoint, 3)).unwrap();
+        assert_eq!(shared.0.lock().unwrap().events.len(), 2);
     }
 }

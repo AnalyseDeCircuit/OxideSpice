@@ -45,7 +45,6 @@ use crate::usbredir::{UsbDeviceIdentity, list_usb_devices};
 #[cfg(feature = "webdav")]
 use crate::webdav::{WebDavConfig, run_webdav};
 
-const RECORD_STATE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 #[cfg(feature = "tls-ring")]
 const MAX_TLS_ROOT_CERTIFICATES: usize = 64;
 #[cfg(feature = "tls-ring")]
@@ -54,7 +53,6 @@ const MAX_NATIVE_INTEGRATION_TASKS: usize = 64;
 const MAX_HELPER_FILE_TRANSFERS: usize = 8;
 const FILE_TRANSFER_COMMAND_QUEUE_CAPACITY: usize = 4;
 const PORT_COMMAND_QUEUE_CAPACITY: usize = 16;
-const PORT_STATE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 #[derive(Debug, thiserror::Error)]
 pub enum HelperRuntimeError {
@@ -82,11 +80,7 @@ struct SessionResources {
     cursor_events: Option<CursorEvents>,
     topology_events: DisplayTopologyEvents,
     playback_packets: Option<PlaybackPackets>,
-    playback_states: HashMap<u8, PlaybackState>,
-    playback_settings: HashMap<u8, PlaybackAudioSettings>,
     record_channels: HashMap<u8, RecordChannel>,
-    record_states: HashMap<u8, RecordState>,
-    record_settings: HashMap<u8, RecordAudioSettings>,
     usbredir_channel_ids: Vec<u8>,
     smartcard_channel_ids: Vec<u8>,
     webdav_channel_ids: Vec<u8>,
@@ -147,6 +141,7 @@ impl MigrationTlsPolicy for HostnameMigrationTlsPolicy {
 pub(crate) async fn run_helper(
     mut requests: mpsc::Receiver<HelperRequest>,
     events: EventSender,
+    _encoding: oxide_spice_helper_protocol::WireEncoding,
     #[cfg(feature = "tls-ring")] migration: Arc<crate::migration::TicketBroker>,
 ) -> Result<(), HelperRuntimeError> {
     let Some(first_request) = requests.recv().await else {
@@ -182,7 +177,11 @@ pub(crate) async fn run_helper(
         #[cfg(unix)]
         {
             scanout = receiver
-                .map(|path| oxide_spice_helper_protocol::scanout::Sender::connect(&path))
+                .map(|path| {
+                    oxide_spice_helper_protocol::scanout::Sender::connect_with_encoding(
+                        &path, _encoding,
+                    )
+                })
                 .transpose()
                 .map_err(|e| HelperRuntimeError::Configuration(e.to_string()))?;
         }
@@ -288,14 +287,23 @@ async fn drive_session(
     publish_agent_audio_volume(resources.agent.audio_volume(), events)?;
     publish_agent_graphics_devices(resources.agent.graphics_devices(), events)?;
     start_generic_port_bridges(resources, events.clone());
+    start_audio_state_watchers(resources, events.clone());
 
-    let mut record_poll = tokio::time::interval(RECORD_STATE_POLL_INTERVAL);
+    let usb_notify = resources.inventory.usb_notify();
     let mut device_poll = tokio::time::interval(Duration::from_secs(1));
     device_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        let has_usb = !resources.usbredir_channel_ids.is_empty();
+        let has_card = !resources.smartcard_channel_ids.is_empty();
+        let poll_devices = resources.inventory.needs_poll_timer(has_usb, has_card);
         tokio::select! {
-            _=device_poll.tick(),if resources.inventory.enabled=>resources.inventory.schedule(!resources.usbredir_channel_ids.is_empty(),!resources.smartcard_channel_ids.is_empty()),
-            update=resources.inventory.tasks.join_next(),if !resources.inventory.tasks.is_empty()=>{
+            _ = usb_notify.notified(), if resources.inventory.enabled && has_usb => {
+                resources.inventory.schedule(has_usb, has_card);
+            }
+            _ = device_poll.tick(), if poll_devices => {
+                resources.inventory.schedule(has_usb, has_card);
+            }
+            update=resources.inventory.next_snapshot(has_usb,has_card),if !resources.inventory.tasks.is_empty()=>{
                 if let Some(Ok(snapshot))=update {
                     #[cfg(feature="usbredir")]
                     for slot in resources.usb_slots.values(){if let Some(d)=slot.device() && snapshot.removed(d){slot.remove(d);}}
@@ -399,10 +407,6 @@ async fn drive_session(
                         pcm_s16le: packet.interleaved_s16le.to_vec(),
                     })?;
                 }
-            }
-            _ = record_poll.tick(), if !resources.record_channels.is_empty() || !resources.session.playback_channels().is_empty() => {
-                publish_playback_state_changes(resources, events)?;
-                publish_record_state_changes(resources, events)?;
             }
             integration = resources.integration_tasks.join_next(), if !resources.integration_tasks.is_empty() => {
                 if let Some(integration) = integration {
@@ -736,11 +740,7 @@ fn take_session_resources(mut session: Session) -> SessionResources {
         cursor_events,
         topology_events,
         playback_packets,
-        playback_states: HashMap::new(),
-        playback_settings: HashMap::new(),
         record_channels,
-        record_states: HashMap::new(),
-        record_settings: HashMap::new(),
         pending_clipboard_requests: HashMap::new(),
         last_cursor_shape: CursorShapeCache::default(),
     }
@@ -807,19 +807,23 @@ async fn run_port_bridge(
     events: EventSender,
 ) {
     let channel_id = channel.channel_id();
-    let mut last_state = None;
-    let mut state_poll = tokio::time::interval(PORT_STATE_POLL_INTERVAL);
+    let mut state_events = channel.state_events();
+    if publish_port_state(state_events.state(), &events).is_err() {
+        return;
+    }
+    let mut state_open = true;
     loop {
         tokio::select! {
-            _ = state_poll.tick() => {
-                let state = channel.state();
-                if last_state.as_ref() != Some(&state) {
-                    last_state = Some(state.clone());
+            state = state_events.changed(), if state_open => match state {
+                Ok(state) => {
                     if publish_port_state(state, &events).is_err() {
                         return;
                     }
                 }
-            }
+                Err(_) => {
+                    state_open = false;
+                }
+            },
             inbound = channel.next() => match inbound {
                 Ok(PortInbound::Data { bytes, discontinuity }) => {
                     if events.send_control(HelperEvent::PortData {
@@ -1287,8 +1291,8 @@ async fn handle_request(
             auto_redirect_filter,
         } => resources.inventory.configure(
             auto_redirect_filter,
-            !resources.usbredir_channel_ids.is_empty()
-                || !resources.smartcard_channel_ids.is_empty(),
+            !resources.usbredir_channel_ids.is_empty(),
+            !resources.smartcard_channel_ids.is_empty(),
         ),
         HelperRequest::GlDrawDone { frame_id } => {
             #[cfg(unix)]
@@ -1691,6 +1695,44 @@ fn with_inputs(
         .and_then(operation)
 }
 
+fn union_helper_rects(a: HelperRect, b: HelperRect) -> Option<HelperRect> {
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+    let right = a.x.checked_add(a.width)?.max(b.x.checked_add(b.width)?);
+    let bottom = a.y.checked_add(a.height)?.max(b.y.checked_add(b.height)?);
+    Some(HelperRect {
+        x,
+        y,
+        width: right.checked_sub(x)?,
+        height: bottom.checked_sub(y)?,
+    })
+}
+
+fn spice_rect_from_helper(
+    rect: HelperRect,
+) -> Result<oxide_spice_protocol::Rect, HelperRuntimeError> {
+    let left = i32::try_from(rect.x)
+        .map_err(|_| HelperRuntimeError::HostApi("dirty rect x exceeds i32".to_owned()))?;
+    let top = i32::try_from(rect.y)
+        .map_err(|_| HelperRuntimeError::HostApi("dirty rect y exceeds i32".to_owned()))?;
+    let right = rect
+        .x
+        .checked_add(rect.width)
+        .and_then(|v| i32::try_from(v).ok())
+        .ok_or_else(|| HelperRuntimeError::HostApi("dirty rect right exceeds i32".to_owned()))?;
+    let bottom = rect
+        .y
+        .checked_add(rect.height)
+        .and_then(|v| i32::try_from(v).ok())
+        .ok_or_else(|| HelperRuntimeError::HostApi("dirty rect bottom exceeds i32".to_owned()))?;
+    Ok(oxide_spice_protocol::Rect {
+        top,
+        left,
+        bottom,
+        right,
+    })
+}
+
 async fn publish_frame(
     frame: oxide_spice_client::FrameEvent,
     events: &EventSender,
@@ -1698,22 +1740,60 @@ async fn publish_frame(
     if !frame.surface.is_primary() {
         return Ok(());
     }
-    let full_refresh = frame.full_refresh_required || events.has_pending_frame()?;
-    let (rect, snapshot) = if full_refresh {
-        (
-            HelperRect {
-                x: 0,
-                y: 0,
-                width: frame.surface.width(),
-                height: frame.surface.height(),
-            },
-            frame.surface.snapshot().await?,
-        )
+    let surface_width = frame.surface.width();
+    let surface_height = frame.surface.height();
+    let pending = events.pending_surface_frame(
+        frame.connection_generation,
+        frame.graphics_epoch,
+        frame.display_channel_id,
+        frame.surface_id,
+    )?;
+    let (full_refresh, target_rect) =
+        if frame.full_refresh_required || matches!(pending, Some((_, true))) {
+            (
+                true,
+                HelperRect {
+                    x: 0,
+                    y: 0,
+                    width: surface_width,
+                    height: surface_height,
+                },
+            )
+        } else {
+            let dirty = helper_rect(frame.dirty)?;
+            match pending {
+                Some((pending_rect, false)) => {
+                    // Coalesce into the bounding dirty region under backpressure,
+                    // escalating to a full-surface snapshot only when the union
+                    // already covers most of the framebuffer (>= 60%).
+                    let surface_area = u64::from(surface_width) * u64::from(surface_height);
+                    match union_helper_rects(pending_rect, dirty) {
+                        Some(merged)
+                            if surface_area > 0
+                                && u64::from(merged.width) * u64::from(merged.height) * 5
+                                    < surface_area * 3 =>
+                        {
+                            (false, merged)
+                        }
+                        _ => (
+                            true,
+                            HelperRect {
+                                x: 0,
+                                y: 0,
+                                width: surface_width,
+                                height: surface_height,
+                            },
+                        ),
+                    }
+                }
+                _ => (false, dirty),
+            }
+        };
+    let snapshot = if full_refresh {
+        frame.surface.snapshot().await?
     } else {
-        (
-            helper_rect(frame.dirty)?,
-            frame.surface.snapshot_region(frame.dirty).await?,
-        )
+        let region = spice_rect_from_helper(target_rect)?;
+        frame.surface.snapshot_region(region).await?
     };
     events.send_frame(HelperEvent::Frame {
         multimedia_time: frame.multimedia_time,
@@ -1721,9 +1801,9 @@ async fn publish_frame(
         graphics_epoch: frame.graphics_epoch,
         display_channel_id: frame.display_channel_id,
         surface_id: frame.surface_id,
-        surface_width: frame.surface.width(),
-        surface_height: frame.surface.height(),
-        rect,
+        surface_width,
+        surface_height,
+        rect: target_rect,
         full_refresh,
         format: HelperPixelFormat::Rgba8,
         pixels: snapshot.pixels,
@@ -1979,199 +2059,284 @@ fn publish_clipboard_offers(
     Ok(())
 }
 
-fn publish_playback_state_changes(
-    resources: &mut SessionResources,
-    events: &EventSender,
-) -> Result<(), HelperIpcError> {
-    let snapshots: Vec<_> = resources
-        .session
-        .playback_channels()
-        .iter()
-        .map(|channel| {
-            (
-                channel.channel_id(),
-                channel.state(),
-                channel.audio_settings(),
-            )
-        })
-        .collect();
-    for (channel_id, current, settings) in snapshots {
-        if resources.playback_states.get(&channel_id) != Some(&current) {
-            resources.playback_states.insert(channel_id, current);
-            let (
-                connection_generation,
-                stream_generation,
-                state,
-                mode_timestamp_ms,
-                start_timestamp_ms,
-                format,
-            ) = match current {
-                PlaybackState::AwaitingMode {
-                    connection_generation,
-                    ..
-                } => (
-                    connection_generation,
-                    None,
-                    HelperPlaybackStateKind::AwaitingMode,
-                    None,
-                    None,
-                    None,
-                ),
-                PlaybackState::Stopped {
-                    connection_generation,
-                    stream_generation,
-                    mode_timestamp_ms,
-                    ..
-                } => (
-                    connection_generation,
-                    Some(stream_generation),
-                    HelperPlaybackStateKind::Stopped,
-                    Some(mode_timestamp_ms),
-                    None,
-                    None,
-                ),
-                PlaybackState::Started {
-                    connection_generation,
-                    stream_generation,
-                    mode_timestamp_ms,
-                    start_timestamp_ms,
-                    format,
-                    ..
-                } => (
-                    connection_generation,
-                    Some(stream_generation),
-                    HelperPlaybackStateKind::Started,
-                    Some(mode_timestamp_ms),
-                    Some(start_timestamp_ms),
-                    Some(format),
-                ),
-                PlaybackState::Closed {
-                    connection_generation,
-                    stream_generation,
-                    ..
-                } => (
-                    connection_generation,
-                    Some(stream_generation),
-                    HelperPlaybackStateKind::Closed,
-                    None,
-                    None,
-                    None,
-                ),
-            };
-            events.send_control(HelperEvent::PlaybackState {
-                connection_generation,
-                channel_id,
-                stream_generation,
-                state,
-                mode_timestamp_ms,
-                start_timestamp_ms,
-                channels: format.map(|format| format.channels),
-                sample_rate_hz: format.map(|format| format.sample_rate_hz),
-            })?;
-        }
-        if resources.playback_settings.get(&channel_id) != Some(&settings) {
-            resources
-                .playback_settings
-                .insert(channel_id, settings.clone());
-            events.send_control(HelperEvent::PlaybackSettings {
-                channel_id,
-                volumes: settings.volume.to_vec(),
-                muted: settings.muted,
-                latency_ms: settings.latency_ms,
-            })?;
-        }
+fn start_audio_state_watchers(resources: &mut SessionResources, events: EventSender) {
+    for channel in resources.session.playback_channels() {
+        let watcher = channel.clone();
+        let events = events.clone();
+        resources
+            .background_tasks
+            .spawn(watch_playback_channel(watcher, events));
     }
-    Ok(())
+    for channel in resources.record_channels.values() {
+        let watcher = channel.state_events();
+        let events = events.clone();
+        resources
+            .background_tasks
+            .spawn(watch_record_channel(watcher, events));
+    }
 }
 
-fn publish_record_state_changes(
-    resources: &mut SessionResources,
-    events: &EventSender,
-) -> Result<(), HelperIpcError> {
-    for (channel_id, channel) in &resources.record_channels {
-        let current = channel.state();
-        if resources.record_states.get(channel_id) != Some(&current) {
-            resources.record_states.insert(*channel_id, current);
-            let (connection_generation, stream_generation, state, start_timestamp_ms, mode, format) =
-                match current {
-                    RecordState::Stopped {
-                        connection_generation,
-                        stream_generation,
-                        ..
-                    } => (
-                        connection_generation,
-                        stream_generation,
-                        HelperRecordStateKind::Stopped,
-                        None,
-                        None,
-                        None,
-                    ),
-                    RecordState::StartRequested {
-                        connection_generation,
-                        stream_generation,
-                        mode,
-                        format,
-                        ..
-                    } => (
-                        connection_generation,
-                        stream_generation,
-                        HelperRecordStateKind::StartRequested,
-                        None,
-                        Some(helper_audio_data_mode(mode)),
-                        Some(format),
-                    ),
-                    RecordState::Recording {
-                        connection_generation,
-                        stream_generation,
-                        start_timestamp_ms,
-                        mode,
-                        format,
-                        ..
-                    } => (
-                        connection_generation,
-                        stream_generation,
-                        HelperRecordStateKind::Recording,
-                        Some(start_timestamp_ms),
-                        Some(helper_audio_data_mode(mode)),
-                        Some(format),
-                    ),
-                    RecordState::Closed {
-                        connection_generation,
-                        stream_generation,
-                        ..
-                    } => (
-                        connection_generation,
-                        stream_generation,
-                        HelperRecordStateKind::Closed,
-                        None,
-                        None,
-                        None,
-                    ),
-                };
-            events.send_control(HelperEvent::RecordState {
-                connection_generation,
-                channel_id: *channel_id,
-                stream_generation,
-                state,
-                start_timestamp_ms,
-                mode,
-                channels: format.map(|format| format.channels),
-                sample_rate_hz: format.map(|format| format.sample_rate_hz),
-            })?;
-        }
-        let settings = channel.audio_settings();
-        if resources.record_settings.get(channel_id) != Some(&settings) {
-            resources
-                .record_settings
-                .insert(*channel_id, settings.clone());
-            events.send_control(HelperEvent::RecordSettings {
-                channel_id: *channel_id,
-                volumes: settings.volume.to_vec(),
-                muted: settings.muted,
-            })?;
+async fn watch_playback_channel(
+    mut state_channel: oxide_spice_client::PlaybackChannel,
+    events: EventSender,
+) {
+    let mut settings_channel = state_channel.clone();
+    let channel_id = state_channel.channel_id();
+    let mut last_state = state_channel.state();
+    if publish_playback_state(channel_id, last_state, &events).is_err() {
+        return;
+    }
+    let mut last_settings = settings_channel.audio_settings();
+    if publish_playback_settings(channel_id, &last_settings, &events).is_err() {
+        return;
+    }
+    let mut state_open = true;
+    let mut settings_open = true;
+    while state_open || settings_open {
+        tokio::select! {
+            state = state_channel.changed(), if state_open => match state {
+                Ok(current) => {
+                    if current != last_state {
+                        last_state = current;
+                        if publish_playback_state(channel_id, current, &events).is_err() {
+                            return;
+                        }
+                    }
+                }
+                Err(_) => state_open = false,
+            },
+            settings = settings_channel.audio_settings_changed(), if settings_open => match settings {
+                Ok(current) => {
+                    if current != last_settings {
+                        last_settings = current;
+                        if publish_playback_settings(channel_id, &last_settings, &events).is_err() {
+                            return;
+                        }
+                    }
+                }
+                Err(_) => settings_open = false,
+            },
         }
     }
-    Ok(())
+}
+
+async fn watch_record_channel(
+    mut state_channel: oxide_spice_client::RecordStateEvents,
+    events: EventSender,
+) {
+    let mut settings_channel = state_channel.clone();
+    let channel_id = state_channel.channel_id();
+    let mut last_state = state_channel.state();
+    if publish_record_state(channel_id, last_state, &events).is_err() {
+        return;
+    }
+    let mut last_settings = settings_channel.audio_settings();
+    if publish_record_settings(channel_id, &last_settings, &events).is_err() {
+        return;
+    }
+    let mut state_open = true;
+    let mut settings_open = true;
+    while state_open || settings_open {
+        tokio::select! {
+            state = state_channel.changed(), if state_open => match state {
+                Ok(current) => {
+                    if current != last_state {
+                        last_state = current;
+                        if publish_record_state(channel_id, current, &events).is_err() {
+                            return;
+                        }
+                    }
+                }
+                Err(_) => state_open = false,
+            },
+            settings = settings_channel.audio_settings_changed(), if settings_open => match settings {
+                Ok(current) => {
+                    if current != last_settings {
+                        last_settings = current;
+                        if publish_record_settings(channel_id, &last_settings, &events).is_err() {
+                            return;
+                        }
+                    }
+                }
+                Err(_) => settings_open = false,
+            },
+        }
+    }
+}
+
+fn publish_playback_state(
+    channel_id: u8,
+    current: PlaybackState,
+    events: &EventSender,
+) -> Result<(), HelperIpcError> {
+    let (
+        connection_generation,
+        stream_generation,
+        state,
+        mode_timestamp_ms,
+        start_timestamp_ms,
+        format,
+    ) = match current {
+        PlaybackState::AwaitingMode {
+            connection_generation,
+            ..
+        } => (
+            connection_generation,
+            None,
+            HelperPlaybackStateKind::AwaitingMode,
+            None,
+            None,
+            None,
+        ),
+        PlaybackState::Stopped {
+            connection_generation,
+            stream_generation,
+            mode_timestamp_ms,
+            ..
+        } => (
+            connection_generation,
+            Some(stream_generation),
+            HelperPlaybackStateKind::Stopped,
+            Some(mode_timestamp_ms),
+            None,
+            None,
+        ),
+        PlaybackState::Started {
+            connection_generation,
+            stream_generation,
+            mode_timestamp_ms,
+            start_timestamp_ms,
+            format,
+            ..
+        } => (
+            connection_generation,
+            Some(stream_generation),
+            HelperPlaybackStateKind::Started,
+            Some(mode_timestamp_ms),
+            Some(start_timestamp_ms),
+            Some(format),
+        ),
+        PlaybackState::Closed {
+            connection_generation,
+            stream_generation,
+            ..
+        } => (
+            connection_generation,
+            Some(stream_generation),
+            HelperPlaybackStateKind::Closed,
+            None,
+            None,
+            None,
+        ),
+    };
+    events.send_control(HelperEvent::PlaybackState {
+        connection_generation,
+        channel_id,
+        stream_generation,
+        state,
+        mode_timestamp_ms,
+        start_timestamp_ms,
+        channels: format.map(|format| format.channels),
+        sample_rate_hz: format.map(|format| format.sample_rate_hz),
+    })
+}
+
+fn publish_playback_settings(
+    channel_id: u8,
+    settings: &PlaybackAudioSettings,
+    events: &EventSender,
+) -> Result<(), HelperIpcError> {
+    events.send_control(HelperEvent::PlaybackSettings {
+        channel_id,
+        volumes: settings.volume.to_vec(),
+        muted: settings.muted,
+        latency_ms: settings.latency_ms,
+    })
+}
+
+fn publish_record_state(
+    channel_id: u8,
+    current: RecordState,
+    events: &EventSender,
+) -> Result<(), HelperIpcError> {
+    let (connection_generation, stream_generation, state, start_timestamp_ms, mode, format) =
+        match current {
+            RecordState::Stopped {
+                connection_generation,
+                stream_generation,
+                ..
+            } => (
+                connection_generation,
+                stream_generation,
+                HelperRecordStateKind::Stopped,
+                None,
+                None,
+                None,
+            ),
+            RecordState::StartRequested {
+                connection_generation,
+                stream_generation,
+                mode,
+                format,
+                ..
+            } => (
+                connection_generation,
+                stream_generation,
+                HelperRecordStateKind::StartRequested,
+                None,
+                Some(helper_audio_data_mode(mode)),
+                Some(format),
+            ),
+            RecordState::Recording {
+                connection_generation,
+                stream_generation,
+                start_timestamp_ms,
+                mode,
+                format,
+                ..
+            } => (
+                connection_generation,
+                stream_generation,
+                HelperRecordStateKind::Recording,
+                Some(start_timestamp_ms),
+                Some(helper_audio_data_mode(mode)),
+                Some(format),
+            ),
+            RecordState::Closed {
+                connection_generation,
+                stream_generation,
+                ..
+            } => (
+                connection_generation,
+                stream_generation,
+                HelperRecordStateKind::Closed,
+                None,
+                None,
+                None,
+            ),
+        };
+    events.send_control(HelperEvent::RecordState {
+        connection_generation,
+        channel_id,
+        stream_generation,
+        state,
+        start_timestamp_ms,
+        mode,
+        channels: format.map(|format| format.channels),
+        sample_rate_hz: format.map(|format| format.sample_rate_hz),
+    })
+}
+
+fn publish_record_settings(
+    channel_id: u8,
+    settings: &RecordAudioSettings,
+    events: &EventSender,
+) -> Result<(), HelperIpcError> {
+    events.send_control(HelperEvent::RecordSettings {
+        channel_id,
+        volumes: settings.volume.to_vec(),
+        muted: settings.muted,
+    })
 }
 
 fn helper_audio_data_mode(mode: oxide_spice_protocol::AudioDataMode) -> HelperAudioDataMode {

@@ -37,8 +37,10 @@ pub use playback::{
     PlaybackAudioSettings, PlaybackChannel, PlaybackFormat, PlaybackPackets, PlaybackPcmPacket,
     PlaybackState,
 };
-pub use port::{PortChannel, PortInbound, PortSendError, PortState};
-pub use record::{RecordAudioSettings, RecordChannel, RecordSendError, RecordState};
+pub use port::{PortChannel, PortInbound, PortSendError, PortState, PortStateEvents};
+pub use record::{
+    RecordAudioSettings, RecordChannel, RecordSendError, RecordState, RecordStateEvents,
+};
 pub use sasl::{SaslCredentials, SaslOptions};
 pub use session::{
     ChannelSubscriptions, ConnectOptions, ConnectionEndpoint, ServerIdentity, Session,

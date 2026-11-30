@@ -98,6 +98,26 @@ impl std::fmt::Debug for PortChannel {
     }
 }
 
+/// Cloneable latest-state watcher for one Port or WebDAV channel.
+#[derive(Clone)]
+pub struct PortStateEvents {
+    state: watch::Receiver<PortState>,
+}
+
+impl PortStateEvents {
+    pub fn state(&self) -> PortState {
+        self.state.borrow().clone()
+    }
+
+    pub async fn changed(&mut self) -> Result<PortState, PortSendError> {
+        self.state
+            .changed()
+            .await
+            .map_err(|_| PortSendError::Closed)?;
+        Ok(self.state.borrow_and_update().clone())
+    }
+}
+
 impl PortChannel {
     pub const fn channel_type(&self) -> ChannelType {
         self.channel_type
@@ -109,6 +129,13 @@ impl PortChannel {
 
     pub fn state(&self) -> PortState {
         self.state.borrow().clone()
+    }
+
+    /// Returns a cloneable state watcher independent from the inbound byte stream.
+    pub fn state_events(&self) -> PortStateEvents {
+        PortStateEvents {
+            state: self.state.clone(),
+        }
     }
 
     pub async fn changed(&mut self) -> Result<PortState, PortSendError> {

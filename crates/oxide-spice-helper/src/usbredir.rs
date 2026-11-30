@@ -2,14 +2,15 @@
 
 use std::collections::VecDeque;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::time::Duration;
 
 use crate::event_writer::EventSender;
 use oxide_spice_client::{UsbRedirChannel, UsbRedirSendError};
 use oxide_spice_helper_protocol::{HelperErrorCategory, HelperEvent, UsbFilter};
-use tokio::sync::{mpsc, watch};
-use usbredirhost::rusb::{Context, UsbContext};
+use tokio::sync::{Notify, mpsc, watch};
+use usbredirhost::rusb::{Context, Hotplug, HotplugBuilder, UsbContext};
 use usbredirhost::{Device, DeviceHandler, LogLevel};
 
 #[derive(Clone)]
@@ -71,7 +72,62 @@ impl Slot {
 #[cfg(target_os = "linux")]
 mod acl;
 const NATIVE_QUEUE_CAPACITY: usize = 16;
-const LIBUSB_EVENT_INTERVAL: Duration = Duration::from_millis(5);
+const LIBUSB_ACTIVE_EVENT_TIMEOUT: Duration = Duration::from_millis(20);
+const HOTPLUG_POLL_TIMEOUT: Duration = Duration::from_millis(250);
+
+struct HotplugSignal {
+    notify: Arc<Notify>,
+}
+
+impl<T: UsbContext> Hotplug<T> for HotplugSignal {
+    fn device_arrived(&mut self, _device: usbredirhost::rusb::Device<T>) {
+        self.notify.notify_one();
+    }
+
+    fn device_left(&mut self, _device: usbredirhost::rusb::Device<T>) {
+        self.notify.notify_one();
+    }
+}
+
+/// Event-driven USB hotplug watcher backed by libusb hotplug callbacks.
+///
+/// Dropping this handle signals the dedicated libusb event thread to exit
+/// without blocking the Tokio runtime.
+pub(crate) struct UsbHotplugWatcher {
+    stop: Arc<AtomicBool>,
+}
+
+impl UsbHotplugWatcher {
+    pub(crate) fn start(notify: Arc<Notify>) -> Option<Self> {
+        if !usbredirhost::rusb::has_hotplug() {
+            return None;
+        }
+        let context = usb_context().ok()?;
+        let registration: usbredirhost::rusb::Registration<Context> = HotplugBuilder::new()
+            .register(context.clone(), Box::new(HotplugSignal { notify }))
+            .ok()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        std::thread::Builder::new()
+            .name("oxide-spice-usb-hotplug".to_owned())
+            .spawn(move || {
+                let _registration = registration;
+                while !worker_stop.load(Ordering::Acquire) {
+                    if context.handle_events(Some(HOTPLUG_POLL_TIMEOUT)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self { stop })
+    }
+}
+
+impl Drop for UsbHotplugWatcher {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
 
 /// Stable physical identity for selecting one libusb device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -185,6 +241,7 @@ pub(crate) async fn run_slot(
 ) -> Result<(), UsbRedirectionError> {
     let (native_output, mut outgoing_bytes) = mpsc::channel(NATIVE_QUEUE_CAPACITY);
     let mut transport_generation = 0_u64;
+    let mut slot_state = slot.state.subscribe();
     let (mut worker_commands, mut worker) =
         spawn_native_worker(slot.clone(), transport_generation, native_output.clone());
 
@@ -195,6 +252,15 @@ pub(crate) async fn run_slot(
                     Ok(result) => result,
                     Err(_) => Err(UsbRedirectionError::WorkerPanicked),
                 };
+            }
+            changed = slot_state.changed() => {
+                if changed.is_err() {
+                    break Ok(());
+                }
+                let _ = slot_state.borrow_and_update();
+                if worker_commands.send(WorkerCommand::StateChanged).is_err() {
+                    break Err(UsbRedirectionError::WorkerTerminated);
+                }
             }
             incoming = channel.next() => {
                 match incoming {
@@ -273,6 +339,7 @@ async fn stop_native_worker(
 
 enum WorkerCommand {
     PeerBytes(Arc<[u8]>),
+    StateChanged,
     Stop,
 }
 
@@ -389,26 +456,55 @@ fn run_native_worker(
                 }
             }
         }
-        match commands.recv_timeout(LIBUSB_EVENT_INTERVAL) {
-            Ok(WorkerCommand::PeerBytes(bytes)) => {
-                native_device.handler().append_peer_bytes(&bytes);
-                match native_device.read_peer() {
-                    Err(
-                        e @ (usbredirhost::Error::DeviceLost | usbredirhost::Error::DeviceRejected),
-                    ) => {
-                        if let Some(d) = attached.take() {
-                            slot.failed(d, e.into())?;
+        // Flush any queued peer writes before blocking for the next event.
+        while native_device.has_data_to_write() != 0 {
+            native_device.write_peer()?;
+        }
+        // When no physical USB device is attached, block until a command or
+        // slot state transition arrives instead of spinning a 5ms poll loop.
+        let next_command = if attached.is_none() {
+            match commands.recv() {
+                Ok(cmd) => Some(cmd),
+                Err(_) => return Ok(()),
+            }
+        } else {
+            match commands.try_recv() {
+                Ok(cmd) => Some(cmd),
+                Err(std_mpsc::TryRecvError::Empty) => None,
+                Err(std_mpsc::TryRecvError::Disconnected) => return Ok(()),
+            }
+        };
+        if let Some(cmd) = next_command {
+            let mut current = Some(cmd);
+            while let Some(command) = current.take() {
+                match command {
+                    WorkerCommand::PeerBytes(bytes) => {
+                        native_device.handler().append_peer_bytes(&bytes);
+                        match native_device.read_peer() {
+                            Err(
+                                e @ (usbredirhost::Error::DeviceLost
+                                | usbredirhost::Error::DeviceRejected),
+                            ) => {
+                                if let Some(d) = attached.take() {
+                                    slot.failed(d, e.into())?;
+                                }
+                            }
+                            result => result?,
                         }
                     }
-                    result => result?,
+                    WorkerCommand::StateChanged => {}
+                    WorkerCommand::Stop => return Ok(()),
+                }
+                if let Ok(more) = commands.try_recv() {
+                    current = Some(more);
                 }
             }
-            Ok(WorkerCommand::Stop) | Err(std_mpsc::RecvTimeoutError::Disconnected) => {
-                return Ok(());
+            if attached.is_some() {
+                context.handle_events(Some(Duration::ZERO))?;
             }
-            Err(std_mpsc::RecvTimeoutError::Timeout) => {}
+        } else if attached.is_some() {
+            context.handle_events(Some(LIBUSB_ACTIVE_EVENT_TIMEOUT))?;
         }
-        context.handle_events(Some(Duration::ZERO))?;
         while native_device.has_data_to_write() != 0 {
             native_device.write_peer()?;
         }

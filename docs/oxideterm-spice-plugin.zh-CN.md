@@ -6,12 +6,22 @@
 
 **写适配器前，先看 OxideTerm 主仓库的旧 SPICE 实现。** 它在 `feat/spice-integration-v2` 分支。RDP / VNC 可以照着搭插件入口；至于两边的消息怎么转，直接看旧适配器的 [`map_request`：宿主输入 → SPICE 请求](https://github.com/AnalyseDeCircuit/oxideterm/blob/03905db66ae476e8017e588d20902deba9b9e590/crates/oxideterm-spice/src/remote_desktop.rs#L60) 和 [`map_event`：SPICE 事件 → 宿主动作](https://github.com/AnalyseDeCircuit/oxideterm/blob/03905db66ae476e8017e588d20902deba9b9e590/crates/oxideterm-spice/src/remote_desktop.rs#L206)。[宿主调用示例](https://github.com/AnalyseDeCircuit/oxideterm/blob/03905db66ae476e8017e588d20902deba9b9e590/crates/oxideterm-gpui-app/src/workspace/remote_desktop/worker.rs#L421) 展示了怎么处理转换结果。可以复用这层映射，窗口和标签页仍由宿主管。
 
-## 先分清两个程序
+## 推荐架构：进程内直连（避免双 Helper 管道套娃）
+
+`oxideterm-spice-helper` 本身就是 Rust 进程，**直接把 `oxide-spice-helper` 作为库依赖引入**并调用 `oxide_spice_helper::run_in_process(requests_rx, events_tx)` 即可。这样整个链路只有**一跳进程边界**：
+
+```text
+OxideTerm 宿主 <--(stdio 宿主协议)--> oxideterm-spice-helper（进程内直接驱动 oxide_spice_helper::run_in_process）--> SPICE 服务端
+```
+
+无需再把 `oxide-spice-helper --stdio` 作为孙子进程拉起，可省掉每一帧画面与每一包 PCM 音频的二次管道拷贝和二次 JSON 编解码。`oxide-spice-helper --stdio` 仍保留给非 Rust 宿主或需要独立沙盒隔离的场景。
+
+### 如果改用独立子进程模式
 
 | 程序 | 谁启动它 | 它负责什么 |
 |---|---|---|
-| `oxideterm-spice-helper`（新插件入口） | OxideTerm | 像 VNC 插件一样，从 stdin 读宿主请求，把状态和画面写回 stdout |
-| `oxide-spice-helper`（OxideSpice 已提供） | 插件入口 | 连接 SPICE 服务端，处理协议和图像解码 |
+| `oxideterm-spice-helper`（插件入口） | OxideTerm | 像 VNC 插件一样，从 stdin 读宿主请求，把状态和画面写回 stdout |
+| `oxide-spice-helper`（可选子进程） | 仅非 Rust 或强隔离场景 | 连接 SPICE 服务端，处理协议和图像解码 |
 
 两边虽然都用标准输入输出，协议却不同。不能直接把下载的 `oxide-spice-helper` 填进插件清单：宿主首先发的是 `StartConnect`，而 OxideSpice 首先等的是 `Hello`。
 

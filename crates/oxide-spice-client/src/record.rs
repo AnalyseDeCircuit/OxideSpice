@@ -134,6 +134,54 @@ impl std::fmt::Debug for RecordChannel {
     }
 }
 
+/// Cloneable latest-state and settings watcher for one Record channel.
+#[derive(Clone)]
+pub struct RecordStateEvents {
+    channel_id: u8,
+    state: watch::Receiver<RecordState>,
+    audio_settings: watch::Receiver<RecordAudioSettings>,
+}
+
+impl std::fmt::Debug for RecordStateEvents {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RecordStateEvents")
+            .field("channel_id", &self.channel_id)
+            .field("state", &*self.state.borrow())
+            .finish_non_exhaustive()
+    }
+}
+
+impl RecordStateEvents {
+    pub const fn channel_id(&self) -> u8 {
+        self.channel_id
+    }
+
+    pub fn state(&self) -> RecordState {
+        *self.state.borrow()
+    }
+
+    pub fn audio_settings(&self) -> RecordAudioSettings {
+        self.audio_settings.borrow().clone()
+    }
+
+    pub async fn changed(&mut self) -> Result<RecordState, RecordSendError> {
+        self.state
+            .changed()
+            .await
+            .map_err(|_| RecordSendError::Closed)?;
+        Ok(*self.state.borrow_and_update())
+    }
+
+    pub async fn audio_settings_changed(&mut self) -> Result<RecordAudioSettings, RecordSendError> {
+        self.audio_settings
+            .changed()
+            .await
+            .map_err(|_| RecordSendError::Closed)?;
+        Ok(self.audio_settings.borrow_and_update().clone())
+    }
+}
+
 impl RecordChannel {
     pub const fn channel_id(&self) -> u8 {
         self.channel_id
@@ -145,6 +193,15 @@ impl RecordChannel {
 
     pub fn audio_settings(&self) -> RecordAudioSettings {
         self.audio_settings.borrow().clone()
+    }
+
+    /// Returns a cloneable event-driven watcher for state and gain/mute changes.
+    pub fn state_events(&self) -> RecordStateEvents {
+        RecordStateEvents {
+            channel_id: self.channel_id,
+            state: self.state.clone(),
+            audio_settings: self.audio_settings.clone(),
+        }
     }
 
     pub fn timestamp_now_ms(&self) -> u32 {

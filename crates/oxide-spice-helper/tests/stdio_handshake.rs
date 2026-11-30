@@ -124,6 +124,7 @@ fn incompatible_hello_rejects_pipelined_credentials_without_disclosure() {
     let hello = HelperRequest::Hello {
         hello: HelperHello {
             protocol_version: HELPER_IPC_PROTOCOL_VERSION + 1,
+            compact_wire: false,
             required_capabilities: Vec::new(),
         },
     };

@@ -88,11 +88,13 @@ pub enum HelperTransportSecurity {
     },
     TlsSubject {
         host_subject: String,
+        #[serde(with = "compact_bytes::base64_bytes_list")]
         root_certificates_der: Vec<Vec<u8>>,
     },
     Plain,
     Tls {
         server_name: String,
+        #[serde(with = "compact_bytes::base64_bytes_list")]
         root_certificates_der: Vec<Vec<u8>>,
     },
 }
@@ -403,6 +405,7 @@ pub enum HelperRequest {
         state: HelperKeyState,
     },
     Scancodes {
+        #[serde(with = "compact_bytes::hex_bytes")]
         bytes: Vec<u8>,
     },
     Modifiers {
@@ -1051,11 +1054,25 @@ pub fn read_initial_hello(
     }))
 }
 
+/// Peeks at the leading `"type"` discriminator emitted by canonical JSON writers
+/// so control and binary lines are deserialized in a single pass. Returns `None`
+/// for non-canonical key orderings or leading whitespace, which fall back cleanly.
+fn fast_is_binary_type(line: &str) -> Option<bool> {
+    let rest = line.strip_prefix("{\"type\":\"")?;
+    let end = rest.find('"')?;
+    Some(rest[..end].ends_with("Binary"))
+}
+
 pub fn read_request(reader: &mut impl BufRead) -> Result<Option<HelperRequest>, HelperIpcError> {
-    let Some(line) = read_bounded_line(reader)? else {
+    let Some(line) = read_bounded_line_secret(reader)? else {
         return Ok(None);
     };
-    if let Ok(header) = serde_json::from_str::<BinaryRequestHeader>(&line) {
+    let binary_header = match fast_is_binary_type(&line) {
+        Some(true) => Some(serde_json::from_str::<BinaryRequestHeader>(&line)?),
+        Some(false) => None,
+        None => serde_json::from_str::<BinaryRequestHeader>(&line).ok(),
+    };
+    if let Some(header) = binary_header {
         let payload_len = match header {
             BinaryRequestHeader::ClipboardProvide { payload_len, .. }
             | BinaryRequestHeader::RecordData { payload_len, .. }
@@ -1104,9 +1121,17 @@ pub fn read_request(reader: &mut impl BufRead) -> Result<Option<HelperRequest>, 
     Ok(Some(serde_json::from_str(&line)?))
 }
 
+/// The default writer remains byte-compatible with v0.1.4.
 pub fn write_request(
     writer: &mut impl Write,
     request: &HelperRequest,
+) -> Result<(), HelperIpcError> {
+    write_request_with_encoding(writer, request, crate::WireEncoding::Legacy)
+}
+pub fn write_request_with_encoding(
+    writer: &mut impl Write,
+    request: &HelperRequest,
+    encoding: crate::WireEncoding,
 ) -> Result<(), HelperIpcError> {
     match request {
         HelperRequest::ClipboardProvide { request_id, data } => write_binary(
@@ -1155,6 +1180,12 @@ pub fn write_request(
                 },
                 data,
             )
+        }
+        HelperRequest::Connect { .. } | HelperRequest::MigrationTicket { .. } => {
+            write_secret_json_line(writer, request, encoding)
+        }
+        HelperRequest::Scancodes { .. } if encoding == crate::WireEncoding::Compact => {
+            write_encoded_line(writer, &mut compact_bytes::encode(request, encoding)?)
         }
         _ => write_json_line(writer, request),
     }
@@ -1279,8 +1310,13 @@ pub fn read_event(reader: &mut impl BufRead) -> Result<Option<HelperEvent>, Help
     let Some(line) = read_bounded_line(reader)? else {
         return Ok(None);
     };
-    let Ok(header) = serde_json::from_str::<BinaryEventHeader>(&line) else {
-        return Ok(Some(serde_json::from_str(&line)?));
+    let header = match fast_is_binary_type(&line) {
+        Some(true) => serde_json::from_str::<BinaryEventHeader>(&line)?,
+        Some(false) => return Ok(Some(serde_json::from_str(&line)?)),
+        None => match serde_json::from_str::<BinaryEventHeader>(&line) {
+            Ok(header) => header,
+            Err(_) => return Ok(Some(serde_json::from_str(&line)?)),
+        },
     };
     let payload_len = match &header {
         BinaryEventHeader::Frame { payload_len, .. }
@@ -1424,7 +1460,39 @@ pub fn read_metadata(reader: &mut impl BufRead) -> Result<Option<HelperMetadata>
     Ok(Some(serde_json::from_str(&line)?))
 }
 
-fn read_bounded_line(
+fn read_bounded_line(reader: &mut impl BufRead) -> Result<Option<String>, HelperIpcError> {
+    let mut bytes = Vec::new();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        let consumed = available
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(available.len(), |index| index + 1);
+        if bytes.len().saturating_add(consumed) > MAX_JSON_LINE_BYTES {
+            return Err(HelperIpcError::LineTooLarge);
+        }
+        bytes.extend_from_slice(&available[..consumed]);
+        let complete = available.get(consumed.wrapping_sub(1)) == Some(&b'\n');
+        reader.consume(consumed);
+        if complete {
+            break;
+        }
+    }
+    while matches!(bytes.last(), Some(b'\r' | b'\n')) {
+        bytes.pop();
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| HelperIpcError::InvalidUtf8)
+}
+
+fn read_bounded_line_secret(
     reader: &mut impl BufRead,
 ) -> Result<Option<Zeroizing<String>>, HelperIpcError> {
     let mut bytes = Zeroizing::new(Vec::new());
@@ -1466,14 +1534,27 @@ fn read_payload(reader: &mut impl Read, payload_len: usize) -> Result<Vec<u8>, H
 }
 
 fn write_json_line(writer: &mut impl Write, value: &impl Serialize) -> Result<(), HelperIpcError> {
-    let mut line = Zeroizing::new(serde_json::to_vec(value)?);
+    write_encoded_line(writer, &mut serde_json::to_vec(value)?)
+}
+fn write_encoded_line(writer: &mut impl Write, line: &mut Vec<u8>) -> Result<(), HelperIpcError> {
     if line.len() >= MAX_JSON_LINE_BYTES {
         return Err(HelperIpcError::LineTooLarge);
     }
     line.push(b'\n');
-    writer.write_all(&line)?;
+    writer.write_all(line)?;
     writer.flush()?;
     Ok(())
+}
+
+fn write_secret_json_line(
+    writer: &mut impl Write,
+    value: &impl Serialize,
+    encoding: crate::WireEncoding,
+) -> Result<(), HelperIpcError> {
+    write_encoded_line(
+        writer,
+        &mut Zeroizing::new(compact_bytes::encode(value, encoding)?),
+    )
 }
 
 fn write_binary(
@@ -1482,7 +1563,7 @@ fn write_binary(
     payload: &[u8],
 ) -> Result<(), HelperIpcError> {
     validate_payload_len(payload.len())?;
-    let mut line = Zeroizing::new(serde_json::to_vec(header)?);
+    let mut line = serde_json::to_vec(header)?;
     if line.len() >= MAX_JSON_LINE_BYTES {
         return Err(HelperIpcError::LineTooLarge);
     }
@@ -1491,6 +1572,240 @@ fn write_binary(
     writer.write_all(payload)?;
     writer.flush()?;
     Ok(())
+}
+
+mod compact_bytes {
+    use crate::WireEncoding;
+    use serde::Serialize;
+    use std::cell::Cell;
+    thread_local! { static ENCODING:Cell<WireEncoding>=const {Cell::new(WireEncoding::Legacy)}; }
+    // Serde field adapters do not receive session state. Scope it to encoding a built-in
+    // request into memory; the caller's writer runs after the previous mode is restored.
+    pub(super) fn encode(
+        value: &impl Serialize,
+        mode: WireEncoding,
+    ) -> serde_json::Result<Vec<u8>> {
+        ENCODING.with(|cell| {
+            struct Restore<'a>(&'a Cell<WireEncoding>, WireEncoding);
+            impl Drop for Restore<'_> {
+                fn drop(&mut self) {
+                    self.0.set(self.1);
+                }
+            }
+            let _restore = Restore(cell, cell.replace(mode));
+            serde_json::to_vec(value)
+        })
+    }
+    use serde::de::{self, SeqAccess, Visitor};
+    use serde::{Deserializer, Serializer};
+    use std::fmt;
+
+    pub mod hex_bytes {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+            if ENCODING.get() == WireEncoding::Legacy {
+                return bytes.serialize(serializer);
+            }
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut encoded = String::with_capacity(bytes.len() * 2);
+            for &b in bytes {
+                encoded.push(HEX[(b >> 4) as usize] as char);
+                encoded.push(HEX[(b & 0x0f) as usize] as char);
+            }
+            serializer.serialize_str(&encoded)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Vec<u8>, D::Error> {
+            struct HexOrSeq;
+
+            impl<'de> Visitor<'de> for HexOrSeq {
+                type Value = Vec<u8>;
+
+                fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    formatter.write_str("a hex string or byte array")
+                }
+
+                fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    if !v.len().is_multiple_of(2) {
+                        return Err(E::custom("odd-length hex byte string"));
+                    }
+                    let mut out = Vec::with_capacity(v.len() / 2);
+                    for pair in v.as_bytes().chunks_exact(2) {
+                        let hi =
+                            decode_nibble(pair[0]).ok_or_else(|| E::custom("invalid hex digit"))?;
+                        let lo =
+                            decode_nibble(pair[1]).ok_or_else(|| E::custom("invalid hex digit"))?;
+                        out.push((hi << 4) | lo);
+                    }
+                    Ok(out)
+                }
+
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    let mut out = Vec::new();
+                    while let Some(b) = seq.next_element::<u8>()? {
+                        out.push(b);
+                    }
+                    Ok(out)
+                }
+            }
+
+            deserializer.deserialize_any(HexOrSeq)
+        }
+
+        fn decode_nibble(byte: u8) -> Option<u8> {
+            match byte {
+                b'0'..=b'9' => Some(byte - b'0'),
+                b'a'..=b'f' => Some(byte - b'a' + 10),
+                b'A'..=b'F' => Some(byte - b'A' + 10),
+                _ => None,
+            }
+        }
+    }
+
+    pub mod base64_bytes_list {
+        use super::*;
+        use serde::ser::SerializeSeq;
+
+        pub fn serialize<S: Serializer>(
+            items: &[Vec<u8>],
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            if ENCODING.get() == WireEncoding::Legacy {
+                return items.serialize(serializer);
+            }
+            let mut seq = serializer.serialize_seq(Some(items.len()))?;
+            for item in items {
+                seq.serialize_element(&encode_base64(item))?;
+            }
+            seq.end()
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Vec<Vec<u8>>, D::Error> {
+            struct Base64OrBytes(Vec<u8>);
+
+            impl<'de> serde::Deserialize<'de> for Base64OrBytes {
+                fn deserialize<D2: Deserializer<'de>>(d: D2) -> Result<Self, D2::Error> {
+                    struct ItemVisitor;
+
+                    impl<'de> Visitor<'de> for ItemVisitor {
+                        type Value = Base64OrBytes;
+
+                        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                            formatter.write_str("a base64 string or byte array")
+                        }
+
+                        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                            decode_base64(v).map(Base64OrBytes).map_err(E::custom)
+                        }
+
+                        fn visit_seq<A: SeqAccess<'de>>(
+                            self,
+                            mut seq: A,
+                        ) -> Result<Self::Value, A::Error> {
+                            let mut out = Vec::new();
+                            while let Some(b) = seq.next_element::<u8>()? {
+                                out.push(b);
+                            }
+                            Ok(Base64OrBytes(out))
+                        }
+                    }
+
+                    d.deserialize_any(ItemVisitor)
+                }
+            }
+
+            let items = <Vec<Base64OrBytes> as serde::Deserialize>::deserialize(deserializer)?;
+            Ok(items.into_iter().map(|item| item.0).collect())
+        }
+
+        fn encode_base64(input: &[u8]) -> String {
+            const TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+            for chunk in input.chunks(3) {
+                let b0 = u32::from(chunk[0]);
+                let b1 = if chunk.len() > 1 {
+                    u32::from(chunk[1])
+                } else {
+                    0
+                };
+                let b2 = if chunk.len() > 2 {
+                    u32::from(chunk[2])
+                } else {
+                    0
+                };
+                let triple = (b0 << 16) | (b1 << 8) | b2;
+                out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+                out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+                if chunk.len() > 1 {
+                    out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+                if chunk.len() > 2 {
+                    out.push(TABLE[(triple & 0x3f) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+            out
+        }
+
+        fn decode_base64(input: &str) -> Result<Vec<u8>, &'static str> {
+            let bytes = input.as_bytes();
+            if !bytes.len().is_multiple_of(4) {
+                return Err("invalid base64 length");
+            }
+            let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+            for (chunk_idx, chunk) in bytes.chunks_exact(4).enumerate() {
+                let is_last = (chunk_idx + 1) * 4 == bytes.len();
+                let a = decode_b64_char(chunk[0]).ok_or("invalid base64 digit")?;
+                let b = decode_b64_char(chunk[1]).ok_or("invalid base64 digit")?;
+                let pad_c = chunk[2] == b'=';
+                let pad_d = chunk[3] == b'=';
+                if (pad_c || pad_d) && !is_last {
+                    return Err("unexpected base64 padding");
+                }
+                if pad_c && !pad_d {
+                    return Err("malformed base64 padding");
+                }
+                let c = if pad_c {
+                    0
+                } else {
+                    decode_b64_char(chunk[2]).ok_or("invalid base64 digit")?
+                };
+                let d = if pad_d {
+                    0
+                } else {
+                    decode_b64_char(chunk[3]).ok_or("invalid base64 digit")?
+                };
+                out.push((a << 2) | (b >> 4));
+                if !pad_c {
+                    out.push((b << 4) | (c >> 2));
+                }
+                if !pad_d {
+                    out.push((c << 6) | d);
+                }
+            }
+            Ok(out)
+        }
+
+        fn decode_b64_char(b: u8) -> Option<u8> {
+            match b {
+                b'A'..=b'Z' => Some(b - b'A'),
+                b'a'..=b'z' => Some(b - b'a' + 26),
+                b'0'..=b'9' => Some(b - b'0' + 52),
+                b'+' => Some(62),
+                b'/' => Some(63),
+                _ => None,
+            }
+        }
+    }
 }
 
 fn validate_payload_len(payload_len: usize) -> Result<(), HelperIpcError> {
@@ -1608,5 +1923,85 @@ mod tests {
         };
         let error = write_request(&mut Vec::new(), &request).expect_err("reject oversized chunk");
         assert!(matches!(error, HelperIpcError::FileTransferChunkTooLarge));
+    }
+
+    #[test]
+    fn scancodes_and_tls_roots_serialize_compactly_and_accept_legacy_arrays() {
+        let scancodes = HelperRequest::Scancodes {
+            bytes: vec![0xe0, 0x48, 0xe0, 0xc8],
+        };
+        let mut wire = Vec::new();
+        write_request(&mut wire, &scancodes).unwrap();
+        assert_eq!(
+            wire,
+            br#"{"type":"scancodes","bytes":[224,72,224,200]}
+"#
+        );
+        wire.clear();
+        write_request_with_encoding(&mut wire, &scancodes, crate::WireEncoding::Compact).unwrap();
+        let text = std::str::from_utf8(&wire).expect("utf-8 json");
+        assert!(text.contains("\"bytes\":\"e048e0c8\""), "got {text}");
+        let decoded = read_request(&mut Cursor::new(wire))
+            .expect("decode compact scancodes")
+            .expect("request exists");
+        assert!(matches!(
+            decoded,
+            HelperRequest::Scancodes { bytes } if bytes == [0xe0, 0x48, 0xe0, 0xc8]
+        ));
+
+        // Legacy integer arrays remain accepted on deserialize.
+        let legacy = b"{\"type\":\"scancodes\",\"bytes\":[224,72]}\n";
+        let decoded = read_request(&mut Cursor::new(legacy))
+            .expect("decode legacy scancodes")
+            .expect("request exists");
+        assert!(matches!(
+            decoded,
+            HelperRequest::Scancodes { bytes } if bytes == [0xe0, 0x48]
+        ));
+
+        let tls = HelperTransportSecurity::Tls {
+            server_name: "vm.example".to_owned(),
+            root_certificates_der: vec![vec![0x30, 0x82, 0x01, 0x0a]],
+        };
+        assert!(
+            serde_json::to_string(&tls)
+                .unwrap()
+                .contains("[[48,130,1,10]]")
+        );
+        let json =
+            String::from_utf8(compact_bytes::encode(&tls, crate::WireEncoding::Compact).unwrap())
+                .unwrap();
+        assert!(json.contains("\"MIIBCg==\""), "got {json}");
+        let roundtrip: HelperTransportSecurity =
+            serde_json::from_str(&json).expect("decode compact tls");
+        assert!(matches!(
+            roundtrip,
+            HelperTransportSecurity::Tls { root_certificates_der, .. }
+                if root_certificates_der == vec![vec![0x30, 0x82, 0x01, 0x0a]]
+        ));
+        let legacy_tls: HelperTransportSecurity = serde_json::from_str(
+            "{\"type\":\"tls\",\"serverName\":\"vm.example\",\"rootCertificatesDer\":[[48,130,1,10]]}",
+        )
+        .expect("decode legacy tls");
+        assert!(matches!(
+            legacy_tls,
+            HelperTransportSecurity::Tls { root_certificates_der, .. }
+                if root_certificates_der == vec![vec![0x30, 0x82, 0x01, 0x0a]]
+        ));
+    }
+
+    #[test]
+    fn reordered_binary_header_keys_still_decode_via_fallback() {
+        let mut wire =
+            br#"{"payloadLen":4,"requestId":11,"type":"clipboardProvideBinary"}"#.to_vec();
+        wire.push(b'\n');
+        wire.extend_from_slice(&[9, 8, 7, 6]);
+        let decoded = read_request(&mut Cursor::new(wire))
+            .expect("decode reordered binary request")
+            .expect("request exists");
+        assert!(matches!(
+            decoded,
+            HelperRequest::ClipboardProvide { request_id: 11, data } if data == [9, 8, 7, 6]
+        ));
     }
 }

@@ -19,7 +19,7 @@ pub use smartcard::{
     PcscReader, SmartcardRedirectionError, check_pcsc_client_library, list_pcsc_readers,
     run_smartcard_redirection,
 };
-pub use stdio::{HelperProcessError, run_stdio};
+pub use stdio::{HelperProcessError, run_in_process, run_stdio};
 #[cfg(feature = "usbredir")]
 pub use usbredir::{UsbDeviceIdentity, UsbRedirectionError, list_usb_devices, run_usb_redirection};
 #[cfg(feature = "webdav")]

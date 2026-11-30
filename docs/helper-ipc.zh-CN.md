@@ -42,6 +42,8 @@ Kerberos。
 
 目标的每个通道都使用新路由和新凭据，不会复用源票据或改成直连。预连接失败会通知源端；若源端已要求立即切换，失败则结束会话。直接使用 Rust 库时，实现 `ProxyMigrationTickets::request` 即可：异步取票后通过给定的单次发送端返回结果，丢弃发送端即拒绝。不需要把管理平台的账号交给 helper。
 
+默认写入格式与 v0.1.4 相同。要启用紧凑格式，宿主设置 `hello.compact_wire = true`，再把 `ack.wire_encoding(&hello)?` 的结果传给 `write_request_with_encoding`。旧端不返回该字段，继续发送整数数组和 JSON scanout；双方确认后才使用十六进制扫描码、Base64 证书和二进制 scanout。
+
 ## 连接顺序
 
 要求完整 helper 的宿主先发送：
@@ -72,8 +74,7 @@ helper 先发送 `connecting`。连接失败时发送带分类的 `error` 和 `f
 
 随后可以立即出现显示拓扑和帧缓冲事件。鼠标模式与键盘锁定键事件用于确定宿主应发送
 绝对还是相对指针输入，并同步锁定键状态。帧携带连接代次和图形代次，宿主可以据此在
-重置或迁移后丢弃过期工作。通常只传输脏区域，不复制完整表面；如果标准输出背压替换
-了排队中的帧，新帧会改为完整主表面快照。
+重置或迁移后丢弃过期工作。通常只传输脏区域，不复制完整表面；输出积压时会合并同一表面的脏区，合并区域较大或需要全量刷新时才发送完整快照。
 
 只有光标代次或形状 ID 变化时才发送光标形状字节。剪贴板传输显式携带选择区和格式，
 不会假定数据一定是 UTF-8 文本。guest 发起的剪贴板请求带有请求 ID，宿主必须通过
@@ -115,7 +116,7 @@ Port 建立有界字节桥。`portState`、`PortDataBinary` 和 `portBreak` 承�
 
 通用 SPICE `.vv` 文件交给 `ViewerFile::parse`。连接参数与标题、全屏、快捷键及设备偏好分别返回；文件中的设置不会自动授权设备。没有内嵌 CA 时使用系统根证书。`disable-channels` 中的通道不会连接，即使订阅也不例外。Main 和 Display 是桌面所必需的，禁用这两类或指定不支持的密码套件会报错。
 
-用 `watchNativeDevices` 获取初始设备列表，之后设备变化时会收到更新（每秒检查一次）。用户同意后才传 `autoRedirectFilter`：规则为 `class,vendor,product,version,allow`，多条用 `|` 分隔，按顺序取第一条匹配，未匹配则拒绝。只自动转发新插入的设备；复合设备的各接口都要通过筛选。`stopUsbRedirection` 释放设备，不断开桌面。Windows 安装 UsbDk 后可用 `OXIDE_SPICE_USB_BACKEND=usbdk` 选择该驱动。Linux 可将 `OXIDE_SPICE_USB_ACL_HELPER` 设为发行版 spice-gtk 授权程序的绝对路径；只有手动选择设备且访问被拒时才请求授权。
+用 `watchNativeDevices` 获取初始设备列表，之后设备变化时会收到更新。USB 优先使用热插拔通知；智能卡和不支持热插拔通知的 USB 后端每秒检查一次。用户同意后才传 `autoRedirectFilter`：规则为 `class,vendor,product,version,allow`，多条用 `|` 分隔，按顺序取第一条匹配，未匹配则拒绝。只自动转发新插入的设备；复合设备的各接口都要通过筛选。`stopUsbRedirection` 释放设备，不断开桌面。Windows 安装 UsbDk 后可用 `OXIDE_SPICE_USB_BACKEND=usbdk` 选择该驱动。Linux 可将 `OXIDE_SPICE_USB_ACL_HELPER` 设为发行版 spice-gtk 授权程序的绝对路径；只有手动选择设备且访问被拒时才请求授权。
 
 软件 CAC 智能卡需要 libcacard 开发包。用 CMake 构建 `native/softcard`，将 `oxide-spice-softcard` 放在 helper 旁边。发送 `startSoftwareSmartcard`，指定服务端提供的智能卡通道、NSS SQL 数据库的绝对路径和三个证书昵称。每次连接有独立进程，私钥留在本机；物理读卡器仍走 PC/SC。
 

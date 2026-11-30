@@ -47,6 +47,8 @@ Set `options.requestMigrationTickets = true` on the initial proxy connection. On
 
 Rust library callers can instead implement `ProxyMigrationTickets::request` and set `ConnectOptions::proxy_migration_tickets`. Return promptly, then send the target on the supplied one-shot sender; dropping it declines. No management credentials are passed to the helper.
 
+The default writer and Unix scanout sender use the v0.1.4 representation. To opt in, set `hello.compact_wire = true`, then pass `ack.wire_encoding(&hello)?` to `write_request_with_encoding`. An older peer omits the extension and continues with integer arrays and JSON scanout. Only an acknowledged offer uses compact hex/base64 and binary scanout.
+
 ## Connection sequence
 
 A host that requires the complete helper starts with:
@@ -80,8 +82,7 @@ Display topology and framebuffer events can follow immediately. Mouse-mode and k
 events tell the host whether to send absolute or relative pointer input and synchronize lock keys.
 A frame includes connection and
 graphics generations so the host can discard stale work across reset or migration. Dirty regions
-are normally delivered without copying the full surface. If stdout backpressure replaces a queued
-frame, the replacement is a full primary-surface snapshot.
+are normally delivered without copying the full surface. Under backpressure, the helper merges pending dirty regions on the same surface. A required full refresh or a large merged region uses a full snapshot.
 
 Cursor shape bytes are sent only when the cursor epoch or shape id changes. Clipboard transfers use
 selection and format values rather than assuming UTF-8 text. Guest clipboard requests carry a
@@ -124,7 +125,7 @@ default device. Unconfigured channels retain transport ownership but receive no 
 physical-device authority. Native work is bounded to 64 concurrent helper tasks and is cancelled
 with the session.
 
-Use `watchNativeDevices` for an initial inventory and subsequent changes (one scan per second). Supply `autoRedirectFilter` after local approval: each ordered rule is `class,vendor,product,version,allow`, separated by `|`; unmatched devices are denied. Auto-attach applies to newly observed devices, not the initial list; composite devices must pass the interface checks. `stopUsbRedirection` releases a device without closing the session. On Windows set `OXIDE_SPICE_USB_BACKEND=usbdk` for an installed UsbDk driver. On Linux set `OXIDE_SPICE_USB_ACL_HELPER` to the absolute path of the distribution's spice-gtk PolicyKit helper if manual selections should prompt for access. Auto-attach never prompts.
+Use `watchNativeDevices` for an initial inventory and subsequent changes. USB uses hotplug notifications when available; smartcard readers and USB backends without hotplug are polled once per second. Supply `autoRedirectFilter` after local approval: each ordered rule is `class,vendor,product,version,allow`, separated by `|`; unmatched devices are denied. Auto-attach applies to newly observed devices, not the initial list; composite devices must pass the interface checks. `stopUsbRedirection` releases a device without closing the session. On Windows set `OXIDE_SPICE_USB_BACKEND=usbdk` for an installed UsbDk driver. On Linux set `OXIDE_SPICE_USB_ACL_HELPER` to the absolute path of the distribution's spice-gtk PolicyKit helper if manual selections should prompt for access. Auto-attach never prompts.
 
 For a software CAC card, build `native/softcard` with CMake and libcacard development files. Install `oxide-spice-softcard` beside the helper. Send `startSoftwareSmartcard` with the offered channel ID, absolute path to an NSS SQL database and three certificate nicknames. Each connection gets its own companion process. Only APDUs cross the SPICE connection; private keys stay local. Physical readers still use PC/SC.
 

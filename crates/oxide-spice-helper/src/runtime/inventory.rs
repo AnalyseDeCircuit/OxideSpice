@@ -34,6 +34,22 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn changes_during_enumeration_schedule_one_followup() {
+        let mut watcher = Watcher::default();
+        watcher.schedule(false, false);
+        watcher.schedule(false, false);
+        watcher.schedule(false, false);
+        assert!(watcher.next_snapshot(false, false).await.unwrap().is_ok());
+        assert!(
+            watcher
+                .next_snapshot(false, false)
+                .await
+                .expect("missed hotplug rescan")
+                .is_ok()
+        );
+        assert!(watcher.next_snapshot(false, false).await.is_none());
+    }
     #[test]
     fn auto_attach_skips_the_initial_inventory_and_uses_only_new_rule_matches() {
         let device = |address| HelperUsbDeviceIdentity {
@@ -60,31 +76,101 @@ mod tests {
         assert!(first.new_devices(Some(&plugged)).is_empty());
     }
 }
-#[derive(Default)]
+use std::sync::Arc;
+use tokio::sync::Notify;
+
 pub(super) struct Watcher {
     pub(super) enabled: bool,
     pub(super) filter: Option<UsbFilter>,
     last: Option<Snapshot>,
     pub(super) tasks: JoinSet<Snapshot>,
+    notify: Arc<Notify>,
+    rescan_requested: bool,
+    #[cfg(feature = "usbredir")]
+    hotplug: Option<crate::usbredir::UsbHotplugWatcher>,
 }
+
+impl Default for Watcher {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            rescan_requested: false,
+            filter: None,
+            last: None,
+            tasks: JoinSet::new(),
+            notify: Arc::new(Notify::new()),
+            #[cfg(feature = "usbredir")]
+            hotplug: None,
+        }
+    }
+}
+
 impl Watcher {
     pub(super) fn configure(
         &mut self,
         filter: Option<String>,
-        available: bool,
+        usb: bool,
+        card: bool,
     ) -> Result<(), String> {
-        if !available {
+        if !usb && !card {
             return Err("no subscribed device channels".into());
         }
         let filter = filter.map(|s| s.parse::<UsbFilter>()).transpose()?;
         self.tasks = JoinSet::new();
+        self.rescan_requested = false;
         self.enabled = true;
         self.filter = filter;
         self.last = None;
+        #[cfg(feature = "usbredir")]
+        {
+            self.hotplug = if usb {
+                crate::usbredir::UsbHotplugWatcher::start(self.notify.clone())
+            } else {
+                None
+            };
+        }
+        // Trigger the initial inventory snapshot immediately instead of waiting for a timer.
+        self.schedule(usb, card);
         Ok(())
+    }
+
+    pub(super) fn usb_notify(&self) -> Arc<Notify> {
+        self.notify.clone()
+    }
+
+    /// Periodic polling is only needed when smartcard readers are watched or
+    /// when libusb hotplug callbacks are unavailable on the host platform.
+    pub(super) fn needs_poll_timer(&self, usb: bool, card: bool) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if card {
+            return true;
+        }
+        #[cfg(feature = "usbredir")]
+        {
+            usb && self.hotplug.is_none()
+        }
+        #[cfg(not(feature = "usbredir"))]
+        {
+            let _ = usb;
+            false
+        }
+    }
+    pub(super) async fn next_snapshot(
+        &mut self,
+        usb: bool,
+        card: bool,
+    ) -> Option<Result<Snapshot, tokio::task::JoinError>> {
+        let result = self.tasks.join_next().await;
+        if std::mem::take(&mut self.rescan_requested) {
+            self.schedule(usb, card);
+        }
+        result
     }
     pub(super) fn schedule(&mut self, usb: bool, card: bool) {
         if !self.tasks.is_empty() {
+            self.rescan_requested = true;
             return;
         }
         #[cfg(feature = "usbredir")]

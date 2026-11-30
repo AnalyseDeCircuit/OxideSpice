@@ -133,10 +133,15 @@ impl Decoder {
         if packet.len() > 16 << 20 || self.source.current_level_bytes() > 16 << 20 {
             return Err(VideoDecodeError::ResourceLimit);
         }
-        let mut buffer = gst::Buffer::from_slice(packet.to_owned());
-        buffer
-            .make_mut()
-            .set_pts(gst::ClockTime::from_mseconds(self.input_time.into()));
+        let mut buffer =
+            gst::Buffer::with_size(packet.len()).map_err(|_| VideoDecodeError::ResourceLimit)?;
+        {
+            let buf_ref = buffer.make_mut();
+            buf_ref.set_pts(gst::ClockTime::from_mseconds(self.input_time.into()));
+            buf_ref
+                .copy_from_slice(0, packet)
+                .map_err(|_| VideoDecodeError::ResourceLimit)?;
+        }
         self.source
             .push_buffer(buffer)
             .map_err(|e| VideoDecodeError::InvalidBitstream(e.to_string()))?;
@@ -148,7 +153,7 @@ impl Decoder {
             .source
             .caps()
             .is_some_and(|c| c.structure(0).is_some_and(|s| s.name() == "image/jpeg"));
-        let Some(sample) = self
+        let Some(mut sample) = self
             .sink
             .try_pull_sample(gst::ClockTime::from_mseconds(if jpeg { 1000 } else { 30 }))
         else {
@@ -168,6 +173,11 @@ impl Decoder {
             }
             return Ok(None);
         };
+        // Drain any already-decoded frames waiting in the sink so presentation
+        // stays aligned to the latest decoded picture.
+        while let Some(newer) = self.sink.try_pull_sample(gst::ClockTime::ZERO) {
+            sample = newer;
+        }
         let info = sample
             .caps()
             .and_then(|c| VideoInfo::from_caps(c).ok())
@@ -201,10 +211,16 @@ impl Decoder {
         {
             return Err(VideoDecodeError::UnsupportedPixelLayout);
         }
-        let mut rgba = Vec::with_capacity(row * h as usize);
-        for y in 0..h as usize {
-            rgba.extend_from_slice(&plane[y * stride..y * stride + row]);
-        }
+        let total = row * h as usize;
+        let rgba = if stride == row {
+            plane[..total].to_vec()
+        } else {
+            let mut rgba = Vec::with_capacity(total);
+            for y in 0..h as usize {
+                rgba.extend_from_slice(&plane[y * stride..y * stride + row]);
+            }
+            rgba
+        };
         Ok(Some(DecodedVideoFrame {
             width: w,
             height: h,
