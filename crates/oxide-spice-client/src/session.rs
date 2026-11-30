@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::{fmt, time::Duration};
 
 use oxide_spice_protocol::{
@@ -167,6 +167,7 @@ struct MigrationManager {
     replacement_senders:
         Arc<HashMap<ChannelIdentity, mpsc::Sender<MigrationReplacement<BoxedStream>>>>,
     active_generation: Arc<AtomicU64>,
+    migration_in_flight: Arc<AtomicBool>,
     prepare_gate: Arc<AsyncMutex<()>>,
 }
 
@@ -185,6 +186,7 @@ impl MigrationManager {
         source_version: u32,
     ) -> Result<(u64, bool), ClientError> {
         let _prepare = self.prepare_gate.lock().await;
+        self.migration_in_flight.store(true, Ordering::Release);
         let generation = self
             .active_generation
             .fetch_add(1, Ordering::AcqRel)
@@ -202,6 +204,7 @@ impl MigrationManager {
         if result.is_err() {
             self.active_generation.fetch_add(1, Ordering::AcqRel);
         }
+        self.migration_in_flight.store(false, Ordering::Release);
         result.map(|seamless| (generation, seamless))
     }
 
@@ -214,6 +217,7 @@ impl MigrationManager {
         destination: &oxide_spice_protocol::MigrationDestination,
     ) -> Result<SwitchHostBootstrap, ClientError> {
         let _prepare = self.prepare_gate.lock().await;
+        self.migration_in_flight.store(true, Ordering::Release);
         let generation = self
             .active_generation
             .fetch_add(1, Ordering::AcqRel)
@@ -224,6 +228,7 @@ impl MigrationManager {
         if result.is_err() {
             self.active_generation.fetch_add(1, Ordering::AcqRel);
         }
+        self.migration_in_flight.store(false, Ordering::Release);
         result
     }
 
@@ -1839,6 +1844,7 @@ fn install_migration_manager(
     cancel: watch::Receiver<bool>,
 ) -> MigrationManager {
     let active_generation = Arc::new(AtomicU64::new(0));
+    let migration_in_flight = Arc::new(AtomicBool::new(false));
     let mut specs = Vec::new();
     let mut replacement_senders = HashMap::new();
     register_migration_channel(
@@ -1850,6 +1856,7 @@ fn install_migration_manager(
         MigrationChannelInitialization::None,
         &cancel,
         &active_generation,
+        &migration_in_flight,
         &mut specs,
         &mut replacement_senders,
     );
@@ -1863,6 +1870,7 @@ fn install_migration_manager(
             MigrationChannelInitialization::Display,
             &cancel,
             &active_generation,
+            &migration_in_flight,
             &mut specs,
             &mut replacement_senders,
         );
@@ -1877,6 +1885,7 @@ fn install_migration_manager(
             MigrationChannelInitialization::None,
             &cancel,
             &active_generation,
+            &migration_in_flight,
             &mut specs,
             &mut replacement_senders,
         );
@@ -1891,6 +1900,7 @@ fn install_migration_manager(
             MigrationChannelInitialization::None,
             &cancel,
             &active_generation,
+            &migration_in_flight,
             &mut specs,
             &mut replacement_senders,
         );
@@ -1905,6 +1915,7 @@ fn install_migration_manager(
             MigrationChannelInitialization::None,
             &cancel,
             &active_generation,
+            &migration_in_flight,
             &mut specs,
             &mut replacement_senders,
         );
@@ -1919,6 +1930,7 @@ fn install_migration_manager(
             MigrationChannelInitialization::Record(record.clock.clone()),
             &cancel,
             &active_generation,
+            &migration_in_flight,
             &mut specs,
             &mut replacement_senders,
         );
@@ -1933,6 +1945,7 @@ fn install_migration_manager(
             MigrationChannelInitialization::None,
             &cancel,
             &active_generation,
+            &migration_in_flight,
             &mut specs,
             &mut replacement_senders,
         );
@@ -1947,6 +1960,7 @@ fn install_migration_manager(
             MigrationChannelInitialization::None,
             &cancel,
             &active_generation,
+            &migration_in_flight,
             &mut specs,
             &mut replacement_senders,
         );
@@ -1961,6 +1975,7 @@ fn install_migration_manager(
             MigrationChannelInitialization::None,
             &cancel,
             &active_generation,
+            &migration_in_flight,
             &mut specs,
             &mut replacement_senders,
         );
@@ -1971,16 +1986,21 @@ fn install_migration_manager(
         specs: specs.into(),
         replacement_senders: Arc::new(replacement_senders),
         active_generation,
+        migration_in_flight,
         prepare_gate: Arc::new(AsyncMutex::new(())),
     }
 }
 
+/// Registers one linked channel with the migration machinery; the argument list mirrors
+/// the per-channel state the manager threads through a single registration pass.
+#[allow(clippy::too_many_arguments)]
 fn register_migration_channel(
     channel: &mut Channel<BoxedStream>,
     identity: ChannelIdentity,
     initialization: MigrationChannelInitialization,
     cancel: &watch::Receiver<bool>,
     active_generation: &Arc<AtomicU64>,
+    in_flight: &Arc<AtomicBool>,
     specs: &mut Vec<MigrationChannelSpec>,
     senders: &mut HashMap<ChannelIdentity, mpsc::Sender<MigrationReplacement<BoxedStream>>>,
 ) {
@@ -1992,7 +2012,12 @@ fn register_migration_channel(
         initialization,
     });
     let (sender, receiver) = mpsc::channel(4);
-    channel.install_migration_path(receiver, cancel.clone(), active_generation.clone());
+    channel.install_migration_path(
+        receiver,
+        cancel.clone(),
+        active_generation.clone(),
+        in_flight.clone(),
+    );
     let replaced = senders.insert(identity, sender);
     debug_assert!(
         replaced.is_none(),
@@ -2315,7 +2340,8 @@ where
     Ok(())
 }
 
-/// Owns all channel tasks and guarantees cancellation plus join on first terminal result.
+/// Owns all channel tasks and guarantees cancellation plus join on the first terminal
+/// result of a required channel.
 async fn supervise_channels(
     channels: LinkedChannels,
     connection_generation: u64,
@@ -2430,8 +2456,13 @@ async fn supervise_channels(
     }));
     let progress = ProgressRegistry::new(progress_channels)?;
     let mut supervisor_cancel = cancel_sender.subscribe();
-    let mut tasks = JoinSet::new();
-    tasks.spawn(run_main(
+    // Optional channels (playback, record, usbredir, smartcard, port) come and go with
+    // guest activity. When one of them closes it must not end the whole session, so
+    // their tasks live in a set the supervisor drains instead of treating the first
+    // completion as terminal.
+    let mut required_tasks = JoinSet::new();
+    let mut optional_tasks = JoinSet::new();
+    required_tasks.spawn(run_main(
         main,
         cancel_receiver.clone(),
         MainTaskContext {
@@ -2448,7 +2479,7 @@ async fn supervise_channels(
     ));
     let surface_budget = surface_budget();
     for (display, display_channel_id) in displays {
-        tasks.spawn(run_display(
+        required_tasks.spawn(run_display(
             display,
             cancel_receiver.clone(),
             DisplayTaskContext {
@@ -2467,7 +2498,7 @@ async fn supervise_channels(
         ));
     }
     if let Some((channel, paths, channel_id)) = inputs {
-        tasks.spawn(run_inputs(
+        required_tasks.spawn(run_inputs(
             channel,
             cancel_receiver.clone(),
             paths,
@@ -2477,7 +2508,7 @@ async fn supervise_channels(
         ));
     }
     for (channel, cursor_sender, channel_id) in cursors {
-        tasks.spawn(run_cursor(
+        required_tasks.spawn(run_cursor(
             channel,
             cancel_receiver.clone(),
             cursor_sender,
@@ -2487,7 +2518,7 @@ async fn supervise_channels(
         ));
     }
     for playback in playbacks {
-        tasks.spawn(run_playback(
+        optional_tasks.spawn(run_playback(
             playback.channel,
             cancel_receiver.clone(),
             playback.state_sender,
@@ -2497,7 +2528,7 @@ async fn supervise_channels(
         ));
     }
     for record in records {
-        tasks.spawn(run_record(
+        optional_tasks.spawn(run_record(
             record.channel,
             cancel_receiver.clone(),
             record.paths,
@@ -2508,7 +2539,7 @@ async fn supervise_channels(
         ));
     }
     for usbredir in usbredir {
-        tasks.spawn(run_usbredir(
+        optional_tasks.spawn(run_usbredir(
             usbredir.channel,
             cancel_receiver.clone(),
             usbredir.paths,
@@ -2518,7 +2549,7 @@ async fn supervise_channels(
         ));
     }
     for smartcard in smartcards {
-        tasks.spawn(run_smartcard(
+        optional_tasks.spawn(run_smartcard(
             smartcard.channel,
             cancel_receiver.clone(),
             smartcard.paths,
@@ -2528,7 +2559,7 @@ async fn supervise_channels(
         ));
     }
     for port in ports {
-        tasks.spawn(run_port(
+        optional_tasks.spawn(run_port(
             port.channel,
             cancel_receiver.clone(),
             port.paths,
@@ -2542,12 +2573,25 @@ async fn supervise_channels(
     let mut terminal = if *supervisor_cancel.borrow() {
         Ok(())
     } else {
-        tokio::select! {
-            result = tasks.join_next() => flatten_optional_join_result(result),
-            changed = supervisor_cancel.changed() => {
-                let _ = changed;
-                Ok(())
-            },
+        loop {
+            tokio::select! {
+                result = required_tasks.join_next() => {
+                    break flatten_required_join_result(result);
+                }
+                // Optional channels close routinely: the guest may idle its playback
+                // stream or detach a redirected device without the connection being
+                // compromised, so their completion is only observed here. The guard
+                // keeps an empty set from making this branch ready forever.
+                optional = optional_tasks.join_next(), if !optional_tasks.is_empty() => {
+                    if let Some(joined) = optional {
+                        let _ = flatten_join_result(joined);
+                    }
+                }
+                changed = supervisor_cancel.changed() => {
+                    let _ = changed;
+                    break Ok(());
+                }
+            }
         }
     };
     state_sender.send_replace(SessionState::Closing);
@@ -2555,7 +2599,12 @@ async fn supervise_channels(
 
     let cleanup = timeout(CHANNEL_SHUTDOWN_GRACE, async {
         let mut result = Ok(());
-        while let Some(joined) = tasks.join_next().await {
+        while let Some(joined) = required_tasks.join_next().await {
+            if result.is_ok() {
+                result = flatten_join_result(joined);
+            }
+        }
+        while let Some(joined) = optional_tasks.join_next().await {
             if result.is_ok() {
                 result = flatten_join_result(joined);
             }
@@ -2567,8 +2616,10 @@ async fn supervise_channels(
         Ok(cleanup_result) if terminal.is_ok() => terminal = cleanup_result,
         Ok(_) => {}
         Err(_) => {
-            tasks.abort_all();
-            while tasks.join_next().await.is_some() {}
+            required_tasks.abort_all();
+            while required_tasks.join_next().await.is_some() {}
+            optional_tasks.abort_all();
+            while optional_tasks.join_next().await.is_some() {}
         }
     }
     match &terminal {
@@ -2585,8 +2636,8 @@ async fn supervise_channels(
     terminal
 }
 
-/// Converts exhaustion of a non-empty task set into an internal ownership failure.
-fn flatten_optional_join_result(
+/// Converts exhaustion of the non-empty required task set into an internal ownership failure.
+fn flatten_required_join_result(
     result: Option<Result<Result<(), ClientError>, tokio::task::JoinError>>,
 ) -> Result<(), ClientError> {
     flatten_join_result(result.ok_or(ClientError::TaskTerminated)?)
@@ -4300,6 +4351,96 @@ mod tests {
         // The session's Display task is still running after the observation
         // window; dropping it here is the shutdown path, not a failure.
         drop(session);
+    }
+
+    /// A server closing an optional channel (QEMU does this when the guest stops
+    /// streaming) must leave the session running and publish the close on that
+    /// channel's own state stream instead of failing the whole connection.
+    #[tokio::test]
+    async fn optional_channel_close_is_published_and_keeps_the_session_running() {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind fake SPICE server");
+        let port = listener.local_addr().expect("listener address").port();
+        let private_key = RsaPrivateKey::new(&mut OsRng, 1024).expect("test RSA key");
+        let server = tokio::spawn(async move {
+            let (mut main_stream, _) = listener.accept().await.expect("Main connection");
+            accept_link(&mut main_stream, &private_key, 0, ChannelType::Main, 0).await;
+            write_test_main_init(&mut main_stream, TEST_SESSION_ID).await;
+            let (message_type, body) = read_mini_message(&mut main_stream).await;
+            assert_eq!(message_type, main_client::ATTACH_CHANNELS);
+            assert!(body.is_empty());
+
+            let mut channels = 2_u32.to_le_bytes().to_vec();
+            channels.extend_from_slice(&[ChannelType::Display as u8, 0]);
+            channels.extend_from_slice(&[ChannelType::Playback as u8, 0]);
+            write_mini_message(&mut main_stream, main_server::CHANNELS_LIST, &channels).await;
+
+            let (mut display_stream, _) = listener.accept().await.expect("Display connection");
+            accept_link(
+                &mut display_stream,
+                &private_key,
+                TEST_SESSION_ID,
+                ChannelType::Display,
+                0,
+            )
+            .await;
+
+            let (mut playback_stream, _) = listener.accept().await.expect("Playback connection");
+            accept_link(
+                &mut playback_stream,
+                &private_key,
+                TEST_SESSION_ID,
+                ChannelType::Playback,
+                0,
+            )
+            .await;
+            // The guest stops streaming: only the optional Playback channel closes.
+            drop(playback_stream);
+
+            // Display initialization follows the last linked channel's handshake.
+            let (message_type, display_init) = read_mini_message(&mut display_stream).await;
+            assert_eq!(message_type, oxide_spice_protocol::display_client::INIT);
+            assert_eq!(display_init.len(), 14);
+
+            // Display stays open until the client tears the session down.
+            let mut discarded = [0_u8; 1024];
+            loop {
+                match display_stream.read(&mut discarded).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+
+        let session = Session::connect(ConnectOptions::new(
+            "127.0.0.1",
+            port,
+            TicketSecret::new("test-ticket"),
+        ))
+        .await
+        .expect("connect session");
+        assert_eq!(session.state(), SessionState::Running);
+        assert_eq!(session.playback_channels().len(), 1);
+        let playback = session.playback_channels()[0].clone();
+
+        let deadline = tokio::time::Instant::now() + TEST_MESSAGE_TIMEOUT;
+        while !matches!(
+            playback.state(),
+            PlaybackState::Closed { channel_id: 0, .. }
+        ) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "Playback close was not published on the channel state stream"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The required channels stay untouched by the optional task's completion.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(session.state(), SessionState::Running);
+
+        session.shutdown().await.expect("clean session shutdown");
+        server.await.expect("fake server task");
     }
 
     async fn write_test_main_init(

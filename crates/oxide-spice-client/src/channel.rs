@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use oxide_spice_protocol::{
     AUTH_MECHANISM_SASL, AUTH_MECHANISM_SPICE, CapabilitySet, ChannelType, DataHeader, Framing,
@@ -172,6 +172,7 @@ pub(crate) struct Channel<S> {
     pending_migration_replacement: Option<Box<MigrationReplacement<S>>>,
     migration_cancel: Option<watch::Receiver<bool>>,
     active_migration_generation: Option<Arc<AtomicU64>>,
+    migration_in_flight: Option<Arc<AtomicBool>>,
     migration_activation_count: u64,
     last_migration_seamless: bool,
     #[cfg(unix)]
@@ -299,14 +300,23 @@ where
         replacements: mpsc::Receiver<MigrationReplacement<S>>,
         cancel: watch::Receiver<bool>,
         active_generation: Arc<AtomicU64>,
+        in_flight: Arc<AtomicBool>,
     ) {
         self.migration_replacements = Some(replacements);
         self.migration_cancel = Some(cancel);
         self.active_migration_generation = Some(active_generation);
+        self.migration_in_flight = Some(in_flight);
     }
 
     pub(crate) const fn migration_activation_count(&self) -> u64 {
         self.migration_activation_count
+    }
+
+    /// Reports whether a migration that can still deliver a replacement transport is running.
+    fn migration_is_in_flight(&self) -> bool {
+        self.migration_in_flight
+            .as_ref()
+            .is_some_and(|in_flight| in_flight.load(Ordering::Acquire))
     }
 
     /// Reports one newly activated transport and advances the task's observation cursor.
@@ -377,9 +387,16 @@ where
             };
             match result {
                 Ok(header) => break header,
-                Err(ClientError::Io(_))
-                    if self.reader.at_header() && self.migration_replacements.is_some() =>
-                {
+                // A transport closing while the peer is not migrating ends this channel;
+                // only a close during an in-flight migration is a seam that still has a
+                // replacement transport coming.
+                Err(error @ ClientError::Io(_)) if self.reader.at_header() => {
+                    let migrating = self.migration_replacements.is_some()
+                        && (self.migration_is_in_flight()
+                            || self.pending_migration_replacement.is_some());
+                    if !migrating {
+                        return Err(error);
+                    }
                     self.activate_migration_target().await?
                 }
                 Err(error) => return Err(error),
@@ -534,6 +551,9 @@ where
             self.migration_replacements.take().unwrap(),
             self.migration_cancel.take().unwrap(),
             self.active_migration_generation.take().unwrap(),
+            self.migration_in_flight
+                .take()
+                .ok_or(ClientError::Internal("missing migration in-flight path"))?,
         );
         *self = replacement;
         Ok(())
@@ -687,6 +707,7 @@ where
         pending_migration_replacement: None,
         migration_cancel: None,
         active_migration_generation: None,
+        migration_in_flight: None,
         migration_activation_count: 0,
         last_migration_seamless: false,
         #[cfg(unix)]
@@ -1021,6 +1042,7 @@ mod tests {
             pending_migration_replacement: None,
             migration_cancel: None,
             active_migration_generation: None,
+            migration_in_flight: None,
             migration_activation_count: 0,
             last_migration_seamless: false,
             #[cfg(unix)]
@@ -1109,6 +1131,7 @@ mod tests {
             pending_migration_replacement: None,
             migration_cancel: None,
             active_migration_generation: None,
+            migration_in_flight: None,
             migration_activation_count: 0,
             last_migration_seamless: false,
             #[cfg(unix)]
@@ -1162,7 +1185,12 @@ mod tests {
         let (replacement_sender, replacement_receiver) = mpsc::channel(1);
         let active_generation = Arc::new(AtomicU64::new(1));
         let (_cancel_sender, cancel_receiver) = watch::channel(false);
-        channel.install_migration_path(replacement_receiver, cancel_receiver, active_generation);
+        channel.install_migration_path(
+            replacement_receiver,
+            cancel_receiver,
+            active_generation,
+            Arc::new(AtomicBool::new(false)),
+        );
         replacement_sender
             .send(MigrationReplacement {
                 generation: 1,
@@ -1237,7 +1265,12 @@ mod tests {
         let (replacement_sender, replacement_receiver) = mpsc::channel(1);
         let active_generation = Arc::new(AtomicU64::new(1));
         let (_cancel_sender, cancel_receiver) = watch::channel(false);
-        channel.install_migration_path(replacement_receiver, cancel_receiver, active_generation);
+        channel.install_migration_path(
+            replacement_receiver,
+            cancel_receiver,
+            active_generation,
+            Arc::new(AtomicBool::new(false)),
+        );
         replacement_sender
             .send(MigrationReplacement {
                 generation: 1,
@@ -1384,7 +1417,12 @@ mod tests {
         let mut ch = test_channel(io);
         let (_tx, rx) = mpsc::channel(1);
         let (_cancel, watch) = watch::channel(false);
-        ch.install_migration_path(rx, watch, Arc::new(AtomicU64::new(1)));
+        ch.install_migration_path(
+            rx,
+            watch,
+            Arc::new(AtomicU64::new(1)),
+            Arc::new(AtomicBool::new(false)),
+        );
         let mut body = Vec::new();
         for fragment in [&[42, 0, 3][..], &[0, 0, 0, 7][..]] {
             peer.write_all(fragment).await.unwrap();
@@ -1432,6 +1470,7 @@ mod tests {
             pending_migration_replacement: None,
             migration_cancel: None,
             active_migration_generation: None,
+            migration_in_flight: None,
             migration_activation_count: 0,
             last_migration_seamless: false,
             #[cfg(unix)]
