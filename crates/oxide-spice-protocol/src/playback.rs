@@ -157,12 +157,17 @@ impl<'a> PlaybackMode<'a> {
     pub fn decode(body: &'a [u8]) -> Result<Self, DecodeError> {
         let mut reader = Reader::new(body);
         let timestamp_ms = reader.u32("playback mode timestamp")?;
-        let mode = AudioDataMode::try_from(reader.u32("playback data mode")?)?;
+        // `audio_data_mode` is declared `enum16` in spice.proto, so the mode is
+        // two bytes wide and everything after it is codec configuration. The
+        // canonical Playback Mode body is therefore six bytes plus optional
+        // codec bytes; reading a u32 here truncated every message sent by
+        // spice-server (issue #5).
+        let mode = AudioDataMode::try_from(u32::from(reader.u16("playback data mode")?))?;
         let codec_data = reader.take(reader.remaining(), "playback mode data")?;
         if mode == AudioDataMode::Raw && !codec_data.is_empty() {
             return Err(DecodeError::new(
                 DecodeErrorKind::InvalidValue,
-                8,
+                6,
                 "raw playback mode data",
             ));
         }
@@ -185,7 +190,8 @@ pub struct PlaybackStart {
 
 impl PlaybackStart {
     pub fn decode(body: &[u8]) -> Result<Self, DecodeError> {
-        const PLAYBACK_START_BYTES: usize = 4 * size_of::<u32>();
+        const PLAYBACK_START_BYTES: usize =
+            size_of::<u32>() + size_of::<u16>() + size_of::<u32>() + size_of::<u32>();
         if body.len() != PLAYBACK_START_BYTES {
             return Err(DecodeError::new(
                 if body.len() < PLAYBACK_START_BYTES {
@@ -206,12 +212,12 @@ impl PlaybackStart {
                 "playback channel count",
             ));
         }
-        let format = AudioSampleFormat::try_from(reader.u32("playback sample format")?)?;
+        let format = AudioSampleFormat::try_from(u32::from(reader.u16("playback sample format")?))?;
         let sample_rate_hz = reader.u32("playback sample rate")?;
         if sample_rate_hz == 0 || sample_rate_hz > MAX_PLAYBACK_SAMPLE_RATE_HZ {
             return Err(DecodeError::new(
                 DecodeErrorKind::ResourceLimit,
-                8,
+                6,
                 "playback sample rate",
             ));
         }
@@ -275,13 +281,13 @@ mod tests {
     #[test]
     fn raw_playback_fields_and_frame_alignment_are_checked() {
         let mut mode = 17_u32.to_le_bytes().to_vec();
-        mode.extend_from_slice(&(AudioDataMode::Raw as u32).to_le_bytes());
+        mode.extend_from_slice(&(AudioDataMode::Raw as u16).to_le_bytes());
         let mode = PlaybackMode::decode(&mode).expect("raw playback mode");
         assert_eq!(mode.timestamp_ms, 17);
         assert!(mode.codec_data.is_empty());
 
         let mut start = 2_u32.to_le_bytes().to_vec();
-        start.extend_from_slice(&(AudioSampleFormat::Signed16LittleEndian as u32).to_le_bytes());
+        start.extend_from_slice(&(AudioSampleFormat::Signed16LittleEndian as u16).to_le_bytes());
         start.extend_from_slice(&48_000_u32.to_le_bytes());
         start.extend_from_slice(&19_u32.to_le_bytes());
         let start = PlaybackStart::decode(&start).expect("playback start");
@@ -296,9 +302,61 @@ mod tests {
     }
 
     #[test]
+    fn playback_mode_accepts_a_six_byte_body() {
+        // Real server body captured in issue #5: timestamp then an `enum16`
+        // mode, with no trailing codec bytes.
+        let mode = PlaybackMode::decode(&[0x26, 0x51, 0x8d, 0x0f, 0x03, 0x00])
+            .expect("six-byte playback mode");
+        assert_eq!(mode.timestamp_ms, 0x0f8d_5126);
+        assert_eq!(mode.mode, AudioDataMode::Opus);
+        assert!(mode.codec_data.is_empty());
+    }
+
+    #[test]
+    fn playback_mode_keeps_codec_data_for_opus() {
+        let mut body = 7_u32.to_le_bytes().to_vec();
+        body.extend_from_slice(&(AudioDataMode::Opus as u16).to_le_bytes());
+        body.extend_from_slice(&[0xaa, 0xbb, 0xcc]);
+        let mode = PlaybackMode::decode(&body).expect("opus playback mode");
+        assert_eq!(mode.mode, AudioDataMode::Opus);
+        assert_eq!(mode.codec_data, [0xaa, 0xbb, 0xcc]);
+    }
+
+    #[test]
+    fn playback_mode_rejects_a_truncated_body() {
+        let error = PlaybackMode::decode(&[0, 0, 0, 0]).expect_err("missing mode");
+        assert_eq!(error.kind, DecodeErrorKind::Truncated);
+        assert_eq!(error.offset, 4);
+    }
+
+    #[test]
+    fn playback_mode_rejects_unknown_encodings() {
+        let mut body = 0_u32.to_le_bytes().to_vec();
+        body.extend_from_slice(&9_u16.to_le_bytes());
+        let error = PlaybackMode::decode(&body).expect_err("unknown mode");
+        assert_eq!(error.kind, DecodeErrorKind::InvalidValue);
+    }
+
+    #[test]
+    fn playback_start_uses_the_declared_sixteen_bit_sample_format() {
+        let mut start = 2_u32.to_le_bytes().to_vec();
+        start.extend_from_slice(&(AudioSampleFormat::Signed16LittleEndian as u16).to_le_bytes());
+        start.extend_from_slice(&48_000_u32.to_le_bytes());
+        start.extend_from_slice(&19_u32.to_le_bytes());
+        let decoded = PlaybackStart::decode(&start).expect("playback start");
+        assert_eq!(decoded.channels, 2);
+        assert_eq!(decoded.sample_rate_hz, 48_000);
+
+        // The pre-fix decoder accepted this padded, u32-format layout.
+        start.splice(4..6, 1_u32.to_le_bytes());
+        let error = PlaybackStart::decode(&start).expect_err("padded start body");
+        assert_eq!(error.kind, DecodeErrorKind::InvalidValue);
+    }
+
+    #[test]
     fn playback_resource_bounds_precede_host_allocation() {
         let mut start = (MAX_PLAYBACK_CHANNELS + 1).to_le_bytes().to_vec();
-        start.extend_from_slice(&(AudioSampleFormat::Signed16LittleEndian as u32).to_le_bytes());
+        start.extend_from_slice(&(AudioSampleFormat::Signed16LittleEndian as u16).to_le_bytes());
         start.extend_from_slice(&48_000_u32.to_le_bytes());
         start.extend_from_slice(&0_u32.to_le_bytes());
         let error = PlaybackStart::decode(&start).expect_err("channel count bound");

@@ -395,18 +395,32 @@ async fn drive_session(
                 )?;
             }
             playback = next_playback(&mut resources.playback_packets) => {
-                if let Some(playback) = playback {
-                    let packet = playback?;
-                    events.send_control(HelperEvent::PlaybackData {
-                        channel_id: packet.channel_id,
-                        stream_generation: packet.stream_generation,
-                        sequence: packet.sequence,
-                        timestamp_ms: packet.timestamp_ms,
-                        channels: packet.format.channels,
-                        sample_rate_hz: packet.format.sample_rate_hz,
-                        discontinuity: packet.discontinuity,
-                        pcm_s16le: packet.interleaved_s16le.to_vec(),
-                    })?;
+                match playback {
+                    Some(Ok(packet)) => {
+                        events.send_control(HelperEvent::PlaybackData {
+                            channel_id: packet.channel_id,
+                            stream_generation: packet.stream_generation,
+                            sequence: packet.sequence,
+                            timestamp_ms: packet.timestamp_ms,
+                            channels: packet.format.channels,
+                            sample_rate_hz: packet.format.sample_rate_hz,
+                            discontinuity: packet.discontinuity,
+                            pcm_s16le: packet.interleaved_s16le.to_vec(),
+                        })?;
+                    }
+                    // Playback is an optional channel: a malformed or aborted
+                    // stream retires only its own pump. The client task has
+                    // already published `PlaybackState::Closed`, and the queue
+                    // replays the same terminal error forever, so stop
+                    // consuming it instead of tearing down the desktop session
+                    // (issue #5).
+                    Some(Err(error)) => {
+                        resources.playback_packets = None;
+                        if error.category() != ErrorCategory::Cancelled {
+                            send_client_error(events, &error)?;
+                        }
+                    }
+                    None => {}
                 }
             }
             integration = resources.integration_tasks.join_next(), if !resources.integration_tasks.is_empty() => {

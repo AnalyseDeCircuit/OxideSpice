@@ -3353,7 +3353,7 @@ mod tests {
 
             let mut playback_mode = 100_u32.to_le_bytes().to_vec();
             playback_mode.extend_from_slice(
-                &(oxide_spice_protocol::AudioDataMode::Raw as u32).to_le_bytes(),
+                &(oxide_spice_protocol::AudioDataMode::Raw as u16).to_le_bytes(),
             );
             write_mini_message(
                 &mut playback_stream,
@@ -3363,7 +3363,7 @@ mod tests {
             .await;
             let mut playback_start = 2_u32.to_le_bytes().to_vec();
             playback_start.extend_from_slice(
-                &(oxide_spice_protocol::AudioSampleFormat::Signed16LittleEndian as u32)
+                &(oxide_spice_protocol::AudioSampleFormat::Signed16LittleEndian as u16)
                     .to_le_bytes(),
             );
             playback_start.extend_from_slice(&48_000_u32.to_le_bytes());
@@ -4436,6 +4436,106 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         // The required channels stay untouched by the optional task's completion.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(session.state(), SessionState::Running);
+
+        session.shutdown().await.expect("clean session shutdown");
+        server.await.expect("fake server task");
+    }
+
+    /// A malformed Playback message must retire only that optional channel.
+    /// Before issue #5 the decode error ended the channel task and the helper
+    /// runtime propagated it, failing the whole desktop session.
+    #[tokio::test]
+    async fn malformed_playback_message_does_not_terminate_the_session() {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind fake SPICE server");
+        let port = listener.local_addr().expect("listener address").port();
+        let private_key = RsaPrivateKey::new(&mut OsRng, 1024).expect("test RSA key");
+        let server = tokio::spawn(async move {
+            let (mut main_stream, _) = listener.accept().await.expect("Main connection");
+            accept_link(&mut main_stream, &private_key, 0, ChannelType::Main, 0).await;
+            write_test_main_init(&mut main_stream, TEST_SESSION_ID).await;
+            let (message_type, body) = read_mini_message(&mut main_stream).await;
+            assert_eq!(message_type, main_client::ATTACH_CHANNELS);
+            assert!(body.is_empty());
+
+            let mut channels = 2_u32.to_le_bytes().to_vec();
+            channels.extend_from_slice(&[ChannelType::Display as u8, 0]);
+            channels.extend_from_slice(&[ChannelType::Playback as u8, 0]);
+            write_mini_message(&mut main_stream, main_server::CHANNELS_LIST, &channels).await;
+
+            let (mut display_stream, _) = listener.accept().await.expect("Display connection");
+            accept_link(
+                &mut display_stream,
+                &private_key,
+                TEST_SESSION_ID,
+                ChannelType::Display,
+                0,
+            )
+            .await;
+
+            let (mut playback_stream, _) = listener.accept().await.expect("Playback connection");
+            accept_link(
+                &mut playback_stream,
+                &private_key,
+                TEST_SESSION_ID,
+                ChannelType::Playback,
+                0,
+            )
+            .await;
+            // Five bytes are a timestamp plus one byte of the two-byte mode:
+            // the same truncation issue #5 reported against the old u32 read.
+            write_mini_message(
+                &mut playback_stream,
+                oxide_spice_protocol::playback_server::MODE,
+                &[0x26, 0x51, 0x8d, 0x0f, 0x03],
+            )
+            .await;
+
+            let (message_type, display_init) = read_mini_message(&mut display_stream).await;
+            assert_eq!(message_type, oxide_spice_protocol::display_client::INIT);
+            assert_eq!(display_init.len(), 14);
+
+            // Display stays open until the client tears the session down.
+            let mut discarded = [0_u8; 1024];
+            loop {
+                match display_stream.read(&mut discarded).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+
+        let mut session = Session::connect(ConnectOptions::new(
+            "127.0.0.1",
+            port,
+            TicketSecret::new("test-ticket"),
+        ))
+        .await
+        .expect("connect session");
+        assert_eq!(session.state(), SessionState::Running);
+        assert_eq!(session.playback_channels().len(), 1);
+        let playback = session.playback_channels()[0].clone();
+        let mut packets = session.take_playback_packets().expect("playback packets");
+
+        let deadline = tokio::time::Instant::now() + TEST_MESSAGE_TIMEOUT;
+        while !matches!(
+            playback.state(),
+            PlaybackState::Closed { channel_id: 0, .. }
+        ) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "Playback failure was not published on the channel state stream"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The packet queue reports the retired task once instead of replaying
+        // the decode failure into the session loop.
+        let error = packets.next().await.expect_err("playback queue closed");
+        assert!(matches!(error, ClientError::TaskTerminated));
+
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(session.state(), SessionState::Running);
 
