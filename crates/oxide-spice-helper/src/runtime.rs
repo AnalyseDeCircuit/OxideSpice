@@ -405,7 +405,7 @@ async fn drive_session(
                             channels: packet.format.channels,
                             sample_rate_hz: packet.format.sample_rate_hz,
                             discontinuity: packet.discontinuity,
-                            pcm_s16le: packet.interleaved_s16le.to_vec(),
+                            pcm_s16le: packet.interleaved_s16le,
                         })?;
                     }
                     // Playback is an optional channel: a malformed or aborted
@@ -1447,8 +1447,7 @@ async fn handle_request(
                 return send_action_error(events, "unknown Record channel id");
             };
             channel
-                .send_pcm_at(timestamp_ms, &pcm_s16le)
-                .await
+                .try_queue_pcm_at(timestamp_ms, pcm_s16le)
                 .map_err(|error| error.to_string())
         }
         HelperRequest::WatchNativeDevices {
@@ -2651,9 +2650,9 @@ async fn next_agent_event(
 
 async fn next_playback(
     playback: &mut Option<PlaybackPackets>,
-) -> Option<Result<oxide_spice_client::PlaybackPcmPacket, ClientError>> {
+) -> Option<Result<oxide_spice_client::PlaybackPcmPacket<Vec<u8>>, ClientError>> {
     match playback {
-        Some(playback) => Some(playback.next().await),
+        Some(playback) => Some(playback.next_owned().await),
         None => std::future::pending().await,
     }
 }

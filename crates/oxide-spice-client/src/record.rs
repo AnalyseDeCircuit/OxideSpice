@@ -110,8 +110,8 @@ enum RecordCommand {
     Data {
         stream_generation: u64,
         timestamp_ms: u32,
-        pcm: Box<[u8]>,
-        completion: oneshot::Sender<Result<(), RecordSendError>>,
+        pcm: Vec<u8>,
+        completion: Option<oneshot::Sender<Result<(), RecordSendError>>>,
     },
 }
 
@@ -251,7 +251,7 @@ impl RecordChannel {
     }
 
     /// Sends one raw PCM packet using a capture backend's explicit timestamp.
-    pub async fn send_pcm_at(&self, timestamp_ms: u32, pcm: &[u8]) -> Result<(), RecordSendError> {
+    fn validate_pcm(&self, pcm: &[u8]) -> Result<u64, RecordSendError> {
         let RecordState::Recording {
             stream_generation,
             format,
@@ -269,13 +269,34 @@ impl RecordChannel {
         if pcm.is_empty() || !pcm.len().is_multiple_of(frame_bytes) {
             return Err(RecordSendError::InvalidData);
         }
+        Ok(stream_generation)
+    }
+
+    /// Hands off one owned packet without holding up display or input dispatch.
+    pub fn try_queue_pcm_at(&self, timestamp_ms: u32, pcm: Vec<u8>) -> Result<(), RecordSendError> {
+        let stream_generation = self.validate_pcm(&pcm)?;
+        self.commands
+            .try_send(RecordCommand::Data {
+                stream_generation,
+                timestamp_ms,
+                pcm,
+                completion: None,
+            })
+            .map_err(|err| match err {
+                mpsc::error::TrySendError::Full(_) => RecordSendError::ResourceLimit,
+                mpsc::error::TrySendError::Closed(_) => RecordSendError::Closed,
+            })
+    }
+
+    pub async fn send_pcm_at(&self, timestamp_ms: u32, pcm: &[u8]) -> Result<(), RecordSendError> {
+        let stream_generation = self.validate_pcm(pcm)?;
         let (completion, completed) = oneshot::channel();
         self.commands
             .send(RecordCommand::Data {
                 stream_generation,
                 timestamp_ms,
-                pcm: Box::from(pcm),
-                completion,
+                pcm: pcm.to_vec(),
+                completion: Some(completion),
             })
             .await
             .map_err(|_| RecordSendError::Closed)?;
@@ -542,14 +563,14 @@ where
                         completion,
                     } => {
                         if phase != RecordPhase::Recording || command_generation != stream_generation {
-                            let _ = completion.send(Err(RecordSendError::Unavailable));
+                            if let Some(completion) = completion { let _ = completion.send(Err(RecordSendError::Unavailable)); }
                             continue;
                         }
                         match data_mode {
                             AudioDataMode::Raw => {
                                 let body = encode_record_packet(timestamp_ms, &pcm)?;
                                 if let Err(error) = channel.write_message(record_client::DATA, &body).await {
-                                    let _ = completion.send(Err(RecordSendError::Closed));
+                                    if let Some(completion) = completion { let _ = completion.send(Err(RecordSendError::Closed)); }
                                     return Err(error);
                                 }
                             }
@@ -568,7 +589,7 @@ where
                                         )?;
                                     let body = encode_record_packet(timestamp_ms, &encoded_opus)?;
                                     if let Err(error) = channel.write_message(record_client::DATA, &body).await {
-                                        let _ = completion.send(Err(RecordSendError::Closed));
+                                        if let Some(completion) = completion { let _ = completion.send(Err(RecordSendError::Closed)); }
                                         return Err(error);
                                     }
                                     consumed_bytes = frame_end;
@@ -577,7 +598,7 @@ where
                             }
                             AudioDataMode::Celt051 => unreachable!("CELT is never selected"),
                         }
-                        let _ = completion.send(Ok(()));
+                        if let Some(completion) = completion { let _ = completion.send(Ok(())); }
                     }
                 }
             }

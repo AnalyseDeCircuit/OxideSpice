@@ -826,51 +826,67 @@ impl SurfaceData {
         })
     }
 
-    /// Scales one decoded stream frame into its destination while preserving pixels outside clip.
+    /// Clips once per scanline, not per destination pixel. Source offsets
+    /// are computed outside the surface write lock.
     fn blit_stream_frame(
         &mut self,
-        destination: Rect,
+        destination: Bounds,
         clip: &StreamClip,
         image: &DecodedVideoFrame,
+        columns: &[usize],
     ) -> Result<(), ClientError> {
-        let destination = self.rect_bounds(destination)?;
-        let source_width = usize::try_from(image.width)
-            .map_err(|_| resource_limit_error("stream source width"))?;
-        let source_height = usize::try_from(image.height)
-            .map_err(|_| resource_limit_error("stream source height"))?;
-        if source_width == 0 || source_height == 0 {
-            return Err(protocol_value_error("stream source dimensions"));
-        }
-        for destination_row in 0..destination.height {
-            let surface_y = destination.y + destination_row;
-            let source_y = destination_row
-                .checked_mul(source_height)
-                .ok_or_else(|| resource_limit_error("stream source row"))?
-                / destination.height;
-            for destination_column in 0..destination.width {
-                let surface_x = destination.x + destination_column;
-                if !stream_clip_contains(clip, surface_x, surface_y)? {
-                    continue;
+        let stride = image.width as usize * 4;
+        let format = self.format;
+        let mut spans = Vec::new();
+        for row in 0..destination.height {
+            let y = destination.y + row;
+            let from = row * image.height as usize / destination.height * stride;
+            let src = &image.rgba[from..from + stride];
+            let start = self.pixel_offset(destination.x, y)?;
+            let dst = &mut self.pixel_bytes_mut()[start..start + destination.width * 4];
+            let mut paint = |left: usize, right: usize| {
+                if columns.is_empty() && format == SurfaceFormat::Argb32 {
+                    dst[left * 4..right * 4].copy_from_slice(&src[left * 4..right * 4]);
+                } else {
+                    for x in left..right {
+                        let offset = if columns.is_empty() {
+                            x * 4
+                        } else {
+                            columns[x]
+                        };
+                        write_surface_pixel(
+                            format,
+                            &mut dst[x * 4..x * 4 + 4],
+                            &src[offset..offset + 4],
+                        );
+                    }
                 }
-                let source_x = destination_column
-                    .checked_mul(source_width)
-                    .ok_or_else(|| resource_limit_error("stream source column"))?
-                    / destination.width;
-                let source_offset = source_y
-                    .checked_mul(source_width)
-                    .and_then(|pixels| pixels.checked_add(source_x))
-                    .and_then(|pixels| pixels.checked_mul(4))
-                    .ok_or_else(|| resource_limit_error("stream source pixel"))?;
-                let destination_offset = self.pixel_offset(surface_x, surface_y)?;
-                let source_pixel = image
-                    .rgba
-                    .get(source_offset..source_offset + 4)
-                    .ok_or_else(|| protocol_value_error("stream source pixel bounds"))?;
-                write_surface_pixel(
-                    self.format,
-                    &mut self.pixel_bytes_mut()[destination_offset..destination_offset + 4],
-                    source_pixel,
-                );
+            };
+            match clip {
+                StreamClip::None => paint(0, destination.width),
+                StreamClip::Rectangles(rects) => {
+                    spans.clear();
+                    for rect in rects {
+                        if (y as i64) < i64::from(rect.top) || y as i64 >= i64::from(rect.bottom) {
+                            continue;
+                        }
+                        let left = (rect.left.max(0) as usize).saturating_sub(destination.x);
+                        let right = (rect.right.max(0) as usize)
+                            .saturating_sub(destination.x)
+                            .min(destination.width);
+                        if left < right {
+                            spans.push((left, right));
+                        }
+                    }
+                    spans.sort_unstable();
+                    let mut painted = 0;
+                    for &(left, right) in &spans {
+                        if painted < right {
+                            paint(left.max(painted), right);
+                            painted = right;
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -2486,17 +2502,13 @@ where
                         message.body,
                         message.header.message_type == display_server::STREAM_DATA_SIZED,
                     )?;
-                    let create = streams
-                        .get(&frame.stream_id)
-                        .ok_or_else(|| protocol_value_error("unknown Display stream data id"))?
-                        .create
-                        .clone();
-                    let frame_width = frame.width.unwrap_or(create.stream_width);
-                    let frame_height = frame.height.unwrap_or(create.stream_height);
-                    let destination = frame.destination.unwrap_or(create.destination);
                     let stream = streams
                         .get(&frame.stream_id)
                         .ok_or_else(|| protocol_value_error("unknown Display stream data id"))?;
+                    let create = &stream.create;
+                    let frame_width = frame.width.unwrap_or(create.stream_width);
+                    let frame_height = frame.height.unwrap_or(create.stream_height);
+                    let destination = frame.destination.unwrap_or(create.destination);
                     let compressed = Arc::<[u8]>::from(frame.data);
                     let image = tokio::select! {
                         changed = cancel.changed() => {
@@ -2510,10 +2522,29 @@ where
                     }?;
                     if let Some((image, pts)) = image {
                         let surface = surface_for_update(&surfaces, create.surface_id)?;
+                        let bounds = image_rect_bounds(destination, surface.width, surface.height)?;
+                        let width = image.width as usize;
+                        if width == 0
+                            || image.height == 0
+                            || width
+                                .checked_mul(image.height as usize)
+                                .and_then(|n| n.checked_mul(4))
+                                != Some(image.rgba.len())
+                        {
+                            return Err(protocol_value_error("stream source dimensions"));
+                        }
+                        let columns = if width == bounds.width {
+                            Vec::new()
+                        } else {
+                            (0..bounds.width)
+                                .map(|x| x * width / bounds.width * 4)
+                                .collect()
+                        };
                         surface.inner.write().await.blit_stream_frame(
-                            destination,
+                            bounds,
                             &create.clip,
                             &image,
+                            &columns,
                         )?;
                         notify_surface_at(
                             Some(pts),
@@ -3067,22 +3098,6 @@ fn attach_jpeg_alpha(
     Ok(())
 }
 
-fn stream_clip_contains(clip: &StreamClip, x: usize, y: usize) -> Result<bool, ClientError> {
-    match clip {
-        StreamClip::None => Ok(true),
-        StreamClip::Rectangles(rectangles) => {
-            let x = i64::try_from(x).map_err(|_| resource_limit_error("stream clip x"))?;
-            let y = i64::try_from(y).map_err(|_| resource_limit_error("stream clip y"))?;
-            Ok(rectangles.iter().any(|rectangle| {
-                x >= i64::from(rectangle.left)
-                    && x < i64::from(rectangle.right)
-                    && y >= i64::from(rectangle.top)
-                    && y < i64::from(rectangle.bottom)
-            }))
-        }
-    }
-}
-
 /// Validates a signed rectangle against an image without unchecked casts.
 fn image_rect_bounds(rect: Rect, width: u32, height: u32) -> Result<Bounds, ClientError> {
     let x = usize::try_from(rect.left).map_err(|_| protocol_value_error("negative rectangle x"))?;
@@ -3489,6 +3504,60 @@ mod tests {
         assert_eq!(
             indexed_palette_index(BitmapFormat::Indexed4Be, &[0xA3], 1).expect("low nibble second"),
             3
+        );
+    }
+
+    #[test]
+    fn clipped_stream_scaling_preserves_gaps_and_normalizes_alpha() {
+        let mut surface = SurfaceData::new(
+            SurfaceCreate {
+                surface_id: 0,
+                width: 4,
+                height: 1,
+                format: SurfaceFormat::Xrgb32,
+                flags: SURFACE_FLAG_PRIMARY,
+            },
+            Arc::new(SurfaceBudget {
+                used: AtomicUsize::new(0),
+                maximum: 16,
+            }),
+        )
+        .unwrap();
+        let image = DecodedVideoFrame {
+            width: 2,
+            height: 1,
+            rgba: vec![1, 2, 3, 0, 4, 5, 6, 0],
+        };
+        let clip = StreamClip::Rectangles(vec![
+            Rect {
+                left: 3,
+                top: 0,
+                right: 4,
+                bottom: 1,
+            },
+            Rect {
+                left: 0,
+                top: 0,
+                right: 2,
+                bottom: 1,
+            },
+        ]);
+        surface
+            .blit_stream_frame(
+                Bounds {
+                    x: 0,
+                    y: 0,
+                    width: 4,
+                    height: 1,
+                },
+                &clip,
+                &image,
+                &[0, 0, 4, 4],
+            )
+            .unwrap();
+        assert_eq!(
+            surface.pixel_bytes(),
+            &[1, 2, 3, 255, 1, 2, 3, 255, 0, 0, 0, 0, 4, 5, 6, 255]
         );
     }
 

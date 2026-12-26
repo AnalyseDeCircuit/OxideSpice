@@ -149,20 +149,20 @@ impl PlaybackChannel {
 
 /// One owned raw PCM packet ready for a host audio adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlaybackPcmPacket {
+pub struct PlaybackPcmPacket<B = Arc<[u8]>> {
     pub connection_generation: u64,
     pub channel_id: u8,
     pub stream_generation: u64,
     pub sequence: u64,
     pub timestamp_ms: u32,
     pub format: PlaybackFormat,
-    pub interleaved_s16le: Arc<[u8]>,
+    pub interleaved_s16le: B,
     pub discontinuity: bool,
 }
 
 /// Single-consumer bounded stream shared by every Playback channel in a session.
 pub struct PlaybackPackets {
-    receiver: mpsc::Receiver<PlaybackPcmPacket>,
+    receiver: mpsc::Receiver<PlaybackPcmPacket<Vec<u8>>>,
 }
 
 impl std::fmt::Debug for PlaybackPackets {
@@ -175,6 +175,21 @@ impl std::fmt::Debug for PlaybackPackets {
 
 impl PlaybackPackets {
     pub async fn next(&mut self) -> Result<PlaybackPcmPacket, ClientError> {
+        let packet = self.next_owned().await?;
+        Ok(PlaybackPcmPacket {
+            connection_generation: packet.connection_generation,
+            channel_id: packet.channel_id,
+            stream_generation: packet.stream_generation,
+            sequence: packet.sequence,
+            timestamp_ms: packet.timestamp_ms,
+            format: packet.format,
+            interleaved_s16le: packet.interleaved_s16le.into(),
+            discontinuity: packet.discontinuity,
+        })
+    }
+
+    /// Transfers the decoded buffer directly to a single playback adapter.
+    pub async fn next_owned(&mut self) -> Result<PlaybackPcmPacket<Vec<u8>>, ClientError> {
         self.receiver
             .recv()
             .await
@@ -183,7 +198,7 @@ impl PlaybackPackets {
 }
 
 /// Creates the shared bounded packet queue for linked Playback owners.
-pub(crate) fn playback_packets() -> (mpsc::Sender<PlaybackPcmPacket>, PlaybackPackets) {
+pub(crate) fn playback_packets() -> (mpsc::Sender<PlaybackPcmPacket<Vec<u8>>>, PlaybackPackets) {
     let (sender, receiver) = mpsc::channel(PLAYBACK_PACKET_QUEUE_CAPACITY);
     (sender, PlaybackPackets { receiver })
 }
@@ -220,7 +235,7 @@ pub(crate) async fn run_playback<S>(
     mut cancel: watch::Receiver<bool>,
     state_sender: watch::Sender<PlaybackState>,
     audio_sender: watch::Sender<PlaybackAudioSettings>,
-    packet_sender: mpsc::Sender<PlaybackPcmPacket>,
+    packet_sender: mpsc::Sender<PlaybackPcmPacket<Vec<u8>>>,
     progress: ProgressRegistry,
 ) -> Result<(), ClientError>
 where
@@ -371,10 +386,10 @@ where
                             .ok_or_else(|| protocol_value_error("Playback Data before Start"))?;
                         let packet = WirePlaybackPacket::decode(message.body)?;
                         let frame_bytes = format.frame_bytes()?;
-                        let pcm: Arc<[u8]> = match data_mode
+                        let pcm: Vec<u8> = match data_mode
                             .ok_or_else(|| protocol_value_error("Playback Data before Mode"))?
                         {
-                            AudioDataMode::Raw => Arc::from(packet.data),
+                            AudioDataMode::Raw => packet.data.to_vec(),
                             AudioDataMode::Opus => {
                                 opus_decoder
                                     .as_mut()
@@ -382,7 +397,7 @@ where
                                         protocol_value_error("Playback Opus decoder state")
                                     })?
                                     .decode_packet(packet.data, &mut decoded_pcm)?;
-                                Arc::from(decoded_pcm.as_slice())
+                                std::mem::take(&mut decoded_pcm)
                             }
                             AudioDataMode::Celt051 => return Err(unsupported_playback_mode()),
                         };

@@ -91,7 +91,7 @@ struct LinkedPlayback {
     channel: Channel<BoxedStream>,
     state_sender: watch::Sender<PlaybackState>,
     audio_sender: watch::Sender<PlaybackAudioSettings>,
-    packet_sender: mpsc::Sender<PlaybackPcmPacket>,
+    packet_sender: mpsc::Sender<PlaybackPcmPacket<Vec<u8>>>,
     channel_id: u8,
 }
 

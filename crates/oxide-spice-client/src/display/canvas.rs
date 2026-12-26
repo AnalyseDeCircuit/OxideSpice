@@ -41,7 +41,22 @@ pub(super) enum MaskedDestinationOperation {
 
 struct SampledPixels {
     format: SurfaceFormat,
-    pixels: Vec<u32>,
+    pixels: Samples,
+}
+
+enum Samples {
+    Solid(u32),
+    Image(Vec<u32>),
+}
+
+impl std::ops::Index<usize> for Samples {
+    type Output = u32;
+    fn index(&self, index: usize) -> &u32 {
+        match self {
+            Self::Solid(pixel) => pixel,
+            Self::Image(pixels) => &pixels[index],
+        }
+    }
 }
 
 const MAX_STROKE_CURVE_DEPTH: u8 = 10;
@@ -103,6 +118,35 @@ pub(super) async fn render_copy(
     let destination = destination_handle.inner.read().await;
     let destination_bounds = destination.rect_bounds(command.base.destination)?;
     drop(destination);
+    // An immutable decoded image cannot alias the destination surface.
+    if command.rop_descriptor == ROP_PUT
+        && mask.is_none()
+        && command.mask.image.is_none()
+        && matches!(command.base.clip, CompositeClip::None)
+        && let PreparedCompositeImage::Pixels(image) = source
+    {
+        let src = image_rect_bounds(command.source.area, image.width, image.height)?;
+        if src.width == destination_bounds.width && src.height == destination_bounds.height {
+            let mut dest = destination_handle.inner.write().await;
+            let stride = dest.width as usize;
+            let format = dest.format;
+            for row in 0..src.height {
+                let from = (src.y + row) * image.width as usize + src.x;
+                let to = (destination_bounds.y + row) * stride + destination_bounds.x;
+                let input = &image.pixels[from..from + src.width];
+                let output = &mut dest.pixels[to..to + src.width];
+                if matches!(format, SurfaceFormat::Argb32) {
+                    output.copy_from_slice(input);
+                } else {
+                    for (out, &pixel) in output.iter_mut().zip(input) {
+                        *out = normalize_word(format, pixel);
+                    }
+                }
+            }
+            drop(dest);
+            return Ok(destination_handle);
+        }
+    }
     let source = sample_source(
         surfaces,
         source,
@@ -880,7 +924,7 @@ async fn sample_source(
         )?;
         Ok(SampledPixels {
             format,
-            pixels: sampled,
+            pixels: Samples::Image(sampled),
         })
     })
     .await
@@ -902,7 +946,7 @@ async fn sample_brush(
         DisplayBrush::None => Err(unsupported_wire("empty Canvas brush")),
         DisplayBrush::Solid(color) => Ok(SampledPixels {
             format: destination_format,
-            pixels: vec![bgrx_to_rgba_word(color, destination_format); pixel_count],
+            pixels: Samples::Solid(bgrx_to_rgba_word(color, destination_format)),
         }),
         DisplayBrush::Pattern { image: _, position } => {
             let pattern = pattern.ok_or(ClientError::Internal("missing prepared pattern"))?;
@@ -938,7 +982,7 @@ async fn sample_brush(
                 }
                 Ok(SampledPixels {
                     format,
-                    pixels: sampled,
+                    pixels: Samples::Image(sampled),
                 })
             })
             .await
@@ -1049,6 +1093,13 @@ fn scale_pixels(
         .checked_mul(output_height)
         .ok_or_else(|| resource_limit_error("Canvas scaled pixels"))?;
     let mut output = Vec::with_capacity(output_pixels);
+    if source.width == output_width && source.height == output_height {
+        for y in source.y..source.y + output_height {
+            let start = y * image_width + source.x;
+            output.extend_from_slice(&pixels[start..start + output_width]);
+        }
+        return Ok(output);
+    }
     for output_y in 0..output_height {
         for output_x in 0..output_width {
             output.push(if scale_mode == 1 {
