@@ -1031,21 +1031,17 @@ impl Session {
             display_capability::CODEC_MJPEG,
             display_capability::PREFERRED_VIDEO_CODEC,
         ];
-        #[cfg(feature = "video-vpx")]
-        let display_capability_bits = display_capability_bits
-            .into_iter()
-            .chain([display_capability::CODEC_VP8, display_capability::CODEC_VP9])
-            .collect::<Vec<_>>();
-        #[cfg(feature = "video-h264")]
-        let display_capability_bits = display_capability_bits
-            .into_iter()
-            .chain([display_capability::CODEC_H264])
-            .collect::<Vec<_>>();
-        #[cfg(feature = "video-h265")]
-        let display_capability_bits = display_capability_bits
-            .into_iter()
-            .chain([display_capability::CODEC_H265])
-            .collect::<Vec<_>>();
+        let mut display_capability_bits = display_capability_bits;
+        for (codec, capability) in [
+            (crate::SpiceVideoCodec::Vp8, display_capability::CODEC_VP8),
+            (crate::SpiceVideoCodec::Vp9, display_capability::CODEC_VP9),
+            (crate::SpiceVideoCodec::H264, display_capability::CODEC_H264),
+            (crate::SpiceVideoCodec::H265, display_capability::CODEC_H265),
+        ] {
+            if crate::supports_video_codec(codec) {
+                display_capability_bits.push(capability);
+            }
+        }
         #[cfg(feature = "composite-pixman")]
         let display_capability_bits = display_capability_bits
             .into_iter()

@@ -47,7 +47,69 @@ pub enum VideoDecodeError {
 #[cfg(feature = "video-gstreamer")]
 mod gst_backend;
 
+/// A dedicated helper can supply its own decoder without making the client
+/// link platform-specific media libraries. Each worker owns one stream.
+pub trait StreamDecoder {
+    fn decode(
+        &mut self,
+        packet: &[u8],
+        width: u32,
+        height: u32,
+        limits: DecodeLimits,
+        cancelled: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<Option<DecodedVideoFrame>, VideoDecodeError>;
+}
+
+pub trait VideoDecoderFactory: Send + Sync {
+    fn supports(&self, codec: SpiceVideoCodec) -> bool;
+    fn create(
+        &self,
+        codec: SpiceVideoCodec,
+        width: u32,
+        height: u32,
+    ) -> Result<Box<dyn StreamDecoder + Send>, VideoDecodeError>;
+}
+
+static PROCESS_FACTORY: std::sync::Mutex<Option<std::sync::Weak<dyn VideoDecoderFactory>>> =
+    std::sync::Mutex::new(None);
+
+/// A helper runs one session per process. Dropping the caller's last strong
+/// reference unregisters the factory; existing streams finish independently.
+pub fn register_video_factory(
+    factory: &std::sync::Arc<dyn VideoDecoderFactory>,
+) -> Result<(), VideoDecodeError> {
+    let mut slot = PROCESS_FACTORY.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.as_ref().and_then(std::sync::Weak::upgrade).is_some() {
+        return Err(VideoDecodeError::Initialization(
+            "video factory already active".into(),
+        ));
+    }
+    *slot = Some(std::sync::Arc::downgrade(factory));
+    Ok(())
+}
+
+fn factory() -> Option<std::sync::Arc<dyn VideoDecoderFactory>> {
+    PROCESS_FACTORY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(std::sync::Weak::upgrade)
+}
+
+pub fn supports_video_codec(codec: SpiceVideoCodec) -> bool {
+    if let Some(factory) = factory() {
+        return factory.supports(codec);
+    }
+    match codec {
+        SpiceVideoCodec::Mjpeg => true,
+        SpiceVideoCodec::Vp8 | SpiceVideoCodec::Vp9 => cfg!(feature = "video-vpx"),
+        SpiceVideoCodec::H264 => cfg!(feature = "video-h264"),
+        SpiceVideoCodec::H265 => cfg!(feature = "video-h265"),
+    }
+}
+
 enum DecoderBackend {
+    External(Box<dyn StreamDecoder + Send>),
     #[cfg(feature = "video-gstreamer")]
     Hardware(gst_backend::Decoder),
     Mjpeg,
@@ -85,12 +147,36 @@ impl SpiceVideoDecoder {
                 "zero initial dimensions".to_owned(),
             ));
         }
+        if let Some(factory) = factory() {
+            if !factory.supports(codec) {
+                return Err(VideoDecodeError::Unavailable("external decoder"));
+            }
+            let decoder = factory.create(codec, initial_width, initial_height)?;
+            return Ok(Self {
+                codec,
+                backend: DecoderBackend::External(decoder),
+            });
+        }
         #[cfg(feature = "video-gstreamer")]
         if let Some(hw) = gst_backend::Decoder::open(codec, initial_width, initial_height) {
             return Ok(Self {
                 codec,
                 backend: DecoderBackend::Hardware(hw),
             });
+        }
+        Self::software(codec, initial_width, initial_height)
+    }
+
+    /// Bypass optional factories when a stream needs an independent fallback.
+    pub fn software(
+        codec: SpiceVideoCodec,
+        initial_width: u32,
+        initial_height: u32,
+    ) -> Result<Self, VideoDecodeError> {
+        if initial_width == 0 || initial_height == 0 {
+            return Err(VideoDecodeError::Initialization(
+                "zero initial dimensions".into(),
+            ));
         }
         let backend = match codec {
             SpiceVideoCodec::Mjpeg => DecoderBackend::Mjpeg,
@@ -157,8 +243,22 @@ impl SpiceVideoDecoder {
         if cancelled() {
             return Err(VideoDecodeError::Cancelled);
         }
-        validate_frame_bound(expected_width, expected_height, limits)?;
+        let expected_bytes = validate_frame_bound(expected_width, expected_height, limits)?;
         let frame = match &mut self.backend {
+            DecoderBackend::External(decoder) => {
+                let result =
+                    decoder.decode(packet, expected_width, expected_height, limits, &cancelled)?;
+                if cancelled() {
+                    return Err(VideoDecodeError::Cancelled);
+                }
+                if result
+                    .as_ref()
+                    .is_some_and(|frame| frame.rgba.len() != expected_bytes)
+                {
+                    return Err(VideoDecodeError::UnsupportedPixelLayout);
+                }
+                result
+            }
             #[cfg(feature = "video-gstreamer")]
             DecoderBackend::Hardware(hw) => {
                 hw.decode(packet, expected_width, expected_height, limits, cancelled)?

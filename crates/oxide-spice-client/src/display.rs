@@ -64,17 +64,16 @@ const MAX_PALETTE_CACHE_BYTES: usize = 256 * 1024;
 const MAX_ACTIVE_STREAMS: usize = 16;
 /// Builds the preference order from codecs that are present in this binary.
 fn preferred_video_codecs() -> Vec<VideoCodec> {
-    vec![
-        #[cfg(feature = "video-h264")]
-        VideoCodec::H264,
-        #[cfg(feature = "video-vpx")]
-        VideoCodec::Vp9,
-        #[cfg(feature = "video-h265")]
-        VideoCodec::H265,
-        #[cfg(feature = "video-vpx")]
-        VideoCodec::Vp8,
-        VideoCodec::Mjpeg,
+    [
+        (VideoCodec::H264, SpiceVideoCodec::H264),
+        (VideoCodec::Vp9, SpiceVideoCodec::Vp9),
+        (VideoCodec::H265, SpiceVideoCodec::H265),
+        (VideoCodec::Vp8, SpiceVideoCodec::Vp8),
+        (VideoCodec::Mjpeg, SpiceVideoCodec::Mjpeg),
     ]
+    .into_iter()
+    .filter_map(|(wire, codec)| oxide_spice_codecs::supports_video_codec(codec).then_some(wire))
+    .collect()
 }
 
 /// Host-facing pixel layout stored by the first Display implementation.

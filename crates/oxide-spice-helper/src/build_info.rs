@@ -30,14 +30,16 @@ pub(crate) fn helper_build_info() -> HelperBuildInfo {
     if cfg!(feature = "audio-opus") {
         capabilities.push(HelperCapability::AudioOpus);
     }
-    if cfg!(feature = "video-vpx") {
+    if crate::supports_video_codec(crate::SpiceVideoCodec::Vp8) {
         capabilities.push(HelperCapability::VideoVp8);
+    }
+    if crate::supports_video_codec(crate::SpiceVideoCodec::Vp9) {
         capabilities.push(HelperCapability::VideoVp9);
     }
-    if cfg!(feature = "video-h264") {
+    if crate::supports_video_codec(crate::SpiceVideoCodec::H264) {
         capabilities.push(HelperCapability::VideoH264);
     }
-    if cfg!(feature = "video-h265") {
+    if crate::supports_video_codec(crate::SpiceVideoCodec::H265) {
         capabilities.push(HelperCapability::VideoH265);
     }
     if cfg!(feature = "webdav") {

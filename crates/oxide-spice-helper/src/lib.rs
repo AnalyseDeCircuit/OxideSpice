@@ -14,6 +14,10 @@ mod usbredir;
 #[cfg(feature = "webdav")]
 mod webdav;
 
+pub use oxide_spice_client::{
+    DecodedVideoFrame, SpiceVideoCodec, SpiceVideoDecoder, StreamDecoder, VideoDecodeError,
+    VideoDecoderFactory, VideoLimits, register_video_factory, supports_video_codec,
+};
 pub use runtime::HelperRuntimeError;
 #[cfg(feature = "smartcard")]
 pub use smartcard::{

@@ -5,6 +5,11 @@ mod auth;
 mod channel;
 mod cursor;
 mod display;
+pub use oxide_spice_codecs::{
+    DecodeLimits as VideoLimits, DecodedVideoFrame, SpiceVideoCodec, SpiceVideoDecoder,
+    StreamDecoder, VideoDecodeError, VideoDecoderFactory, register_video_factory,
+    supports_video_codec,
+};
 mod error;
 mod inputs;
 mod playback;
