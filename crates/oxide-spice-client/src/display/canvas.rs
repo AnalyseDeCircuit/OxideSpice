@@ -16,6 +16,90 @@ const ROP_INVERT_SOURCE: u16 = 1 << 0;
 const ROP_INVERT_BRUSH: u16 = 1 << 1;
 const ROP_INVERT_DESTINATION: u16 = 1 << 2;
 const ROP_PUT: u16 = 1 << 3;
+
+pub(super) async fn external_fill(
+    surfaces: &HashMap<u32, SurfaceHandle>,
+    cmd: &DrawFill,
+) -> Result<Option<SurfaceHandle>, ClientError> {
+    let DisplayBrush::Solid(color) = cmd.brush else {
+        return Ok(None);
+    };
+    if cmd.base.surface_id != 0
+        || cmd.rop_descriptor != ROP_PUT
+        || cmd.mask.image.is_some()
+        || !matches!(cmd.base.clip, CompositeClip::None)
+    {
+        return Ok(None);
+    }
+    let handle = surface_for_update(surfaces, 0)?;
+    let mut data = handle.inner.write().await;
+    let dst = data.rect_bounds(cmd.base.destination)?;
+    let rgba = bgrx_to_rgba_word(color, data.format).to_ne_bytes();
+    let Some(next) = data.external.as_ref().and_then(|v| {
+        v.fill(
+            [dst.x as _, dst.y as _, dst.width as _, dst.height as _],
+            rgba,
+        )
+    }) else {
+        return Ok(None);
+    };
+    data.external = Some(next);
+    drop(data);
+    Ok(Some(handle))
+}
+
+pub(super) async fn external_copy(
+    surfaces: &HashMap<u32, SurfaceHandle>,
+    cmd: &DrawCopy,
+    source: &PreparedCompositeImage,
+) -> Result<Option<SurfaceHandle>, ClientError> {
+    if cmd.base.surface_id != 0
+        || cmd.rop_descriptor != ROP_PUT
+        || cmd.mask.image.is_some()
+        || !matches!(cmd.base.clip, CompositeClip::None)
+    {
+        return Ok(None);
+    }
+    let handle = surface_for_update(surfaces, 0)?;
+    let mut data = handle.inner.write().await;
+    let Some(v) = &data.external else {
+        return Ok(None);
+    };
+    if data.format != SurfaceFormat::Xrgb32 {
+        return Ok(None);
+    }
+    let dst = data.rect_bounds(cmd.base.destination)?;
+    let rect = [dst.x as _, dst.y as _, dst.width as _, dst.height as _];
+    let next = match source {
+        PreparedCompositeImage::Pixels(image) => {
+            if image.format == SurfaceFormat::A8 {
+                return Ok(None);
+            }
+            let src = image_rect_bounds(cmd.source.area, image.width, image.height)?;
+            if (src.width, src.height) != (dst.width, dst.height) {
+                return Ok(None);
+            }
+            let from = src.y * image.width as usize + src.x;
+            v.upload(
+                rect,
+                bytemuck::cast_slice(&image.pixels[from..]),
+                image.width as usize * 4,
+            )
+        }
+        PreparedCompositeImage::Surface(s) if s.surface_id == 0 => {
+            let src = data.rect_bounds(cmd.source.area)?;
+            if (src.width, src.height) != (dst.width, dst.height) {
+                return Ok(None);
+            }
+            v.copy(rect, [src.x as _, src.y as _])
+        }
+        _ => None,
+    };
+    let Some(next) = next else { return Ok(None) };
+    data.external = Some(next);
+    drop(data);
+    Ok(Some(handle))
+}
 const ROP_OR: u16 = 1 << 4;
 const ROP_AND: u16 = 1 << 5;
 const ROP_XOR: u16 = 1 << 6;

@@ -49,6 +49,30 @@ mod gst_backend;
 
 /// An in-process, immutable full video picture. No handle is serialized.
 pub trait VideoSurface: Send + Sync {
+    /// The destination is already bounded and the producer owns the only
+    /// mutable surface. Decline unsupported operations before changing it.
+    fn copy(&self, _dst: [u32; 4], _src: [u32; 2]) -> Option<std::sync::Arc<dyn VideoSurface>> {
+        None
+    }
+    fn fill(&self, _dst: [u32; 4], _rgba: [u8; 4]) -> Option<std::sync::Arc<dyn VideoSurface>> {
+        None
+    }
+    fn upload(
+        &self,
+        _dst: [u32; 4],
+        _rgba: &[u8],
+        _stride: usize,
+    ) -> Option<std::sync::Arc<dyn VideoSurface>> {
+        None
+    }
+    fn overlay(
+        &self,
+        _dst: [u32; 4],
+        _src: &dyn VideoSurface,
+        _origin: [u32; 2],
+    ) -> Option<std::sync::Arc<dyn VideoSurface>> {
+        None
+    }
     fn size(&self) -> (u32, u32);
     fn read_rgba(&self) -> Result<Vec<u8>, VideoDecodeError>;
     fn handle(&self) -> std::sync::Arc<dyn std::any::Any + Send + Sync>;

@@ -823,6 +823,47 @@ impl SurfaceBudget {
 }
 
 impl SurfaceData {
+    fn overlay_video(
+        &mut self,
+        bounds: &Bounds,
+        clip: &StreamClip,
+        source: &dyn VideoSurface,
+    ) -> bool {
+        let Some(mut next) = self.external.clone() else {
+            return false;
+        };
+        let (x, y) = (bounds.x as u32, bounds.y as u32);
+        let (right, bottom) = (x + bounds.width as u32, y + bounds.height as u32);
+        let mut apply = |l: u32, t: u32, r: u32, b: u32| {
+            if l >= r || t >= b {
+                return true;
+            }
+            let Some(updated) = next.overlay([l, t, r - l, b - t], source, [l - x, t - y]) else {
+                return false;
+            };
+            next = updated;
+            true
+        };
+        let ok = match clip {
+            StreamClip::None => apply(x, y, right, bottom),
+            StreamClip::Rectangles(rs) => {
+                rs.len() <= 64
+                    && rs.iter().all(|r| {
+                        apply(
+                            x.max(r.left.max(0) as u32),
+                            y.max(r.top.max(0) as u32),
+                            right.min(r.right.max(0) as u32),
+                            bottom.min(r.bottom.max(0) as u32),
+                        )
+                    })
+            }
+        };
+        if ok {
+            self.external = Some(next);
+        }
+        ok
+    }
+
     fn materialize(&mut self) -> Result<(), ClientError> {
         if let Some(source) = &self.external {
             let rgba = source
@@ -956,6 +997,23 @@ impl SurfaceData {
                 .ok_or_else(|| resource_limit_error("copy bits right"))?,
         };
         let source = self.rect_bounds(source_rect)?;
+        if let Some(current) = self.external.as_ref() {
+            if matches!(copy.clip, CompositeClip::None)
+                && let Some(next) = current.copy(
+                    [
+                        destination.x as u32,
+                        destination.y as u32,
+                        destination.width as u32,
+                        destination.height as u32,
+                    ],
+                    [source.x as u32, source.y as u32],
+                )
+            {
+                self.external = Some(next);
+                return Ok(());
+            }
+            self.materialize()?;
+        }
         if !matches!(copy.clip, CompositeClip::None) {
             let surface_width = usize::try_from(self.width)
                 .map_err(|_| resource_limit_error("copy bits surface width"))?;
@@ -2324,10 +2382,7 @@ where
             if external_primary
                 && matches!(
                     message.header.message_type,
-                    display_server::DRAW_FILL
-                        | display_server::DRAW_OPAQUE
-                        | display_server::DRAW_COPY
-                        | display_server::DRAW_BLEND
+                    display_server::DRAW_OPAQUE
                         | display_server::DRAW_BLACKNESS
                         | display_server::DRAW_WHITENESS
                         | display_server::DRAW_INVERS
@@ -2336,7 +2391,6 @@ where
                         | display_server::DRAW_TEXT
                         | display_server::DRAW_TRANSPARENT
                         | display_server::DRAW_ALPHA_BLEND
-                        | display_server::COPY_BITS
                         | display_server::DRAW_COMPOSITE
                 )
             {
@@ -2593,30 +2647,37 @@ where
                         let surface = surface_for_update(&surfaces, create.surface_id)?;
                         let bounds = image_rect_bounds(destination, surface.width, surface.height)?;
                         let image = match image {
-                            DisplayPicture::External(source)
+                            DisplayPicture::External(source) => {
+                                let (width, height) = source.size();
+                                let mut data = surface.inner.write().await;
                                 if create.surface_id == 0
+                                    && data.format != SurfaceFormat::A8
                                     && matches!(create.clip, StreamClip::None)
                                     && bounds.x == 0
                                     && bounds.y == 0
                                     && (bounds.width, bounds.height)
                                         == (surface.width as usize, surface.height as usize)
-                                    && source.size() == (surface.width, surface.height) =>
-                            {
-                                let mut data = surface.inner.write().await;
-                                data.external = Some(source);
-                                data.pixels = Vec::new();
-                                external_primary = true;
-                                None
-                            }
-                            DisplayPicture::External(source) => {
-                                let (width, height) = source.size();
-                                Some(DecodedVideoFrame {
-                                    width,
-                                    height,
-                                    rgba: source
-                                        .read_rgba()
-                                        .map_err(|_| protocol_value_error("video readback"))?,
-                                })
+                                    && source.size() == (surface.width, surface.height)
+                                {
+                                    data.external = Some(source);
+                                    data.pixels = Vec::new();
+                                    external_primary = true;
+                                    None
+                                } else if (width as usize, height as usize)
+                                    == (bounds.width, bounds.height)
+                                    && data.overlay_video(&bounds, &create.clip, source.as_ref())
+                                {
+                                    None
+                                } else {
+                                    drop(data);
+                                    Some(DecodedVideoFrame {
+                                        width,
+                                        height,
+                                        rgba: source
+                                            .read_rgba()
+                                            .map_err(|_| protocol_value_error("video readback"))?,
+                                    })
+                                }
                             }
                             DisplayPicture::Cpu(p) => Some(p),
                         };
@@ -2639,8 +2700,21 @@ where
                                     .collect()
                             };
                             let mut data = surface.inner.write().await;
-                            data.materialize()?;
-                            data.blit_stream_frame(bounds, &create.clip, &image, &columns)?;
+                            if data.external.is_some()
+                                && matches!(create.clip, StreamClip::None)
+                                && bounds.x == 0
+                                && bounds.y == 0
+                                && bounds.width == data.width as usize
+                                && bounds.height == data.height as usize
+                                && (bounds.width, bounds.height) == (width, image.height as usize)
+                            {
+                                data.external = None;
+                                data.pixels = rgba_bytes_into_words(image.rgba);
+                                external_primary = false;
+                            } else {
+                                data.materialize()?;
+                                data.blit_stream_frame(bounds, &create.clip, &image, &columns)?;
+                            }
                         }
                         notify_surface_at(
                             Some(pts),
@@ -2710,9 +2784,18 @@ where
                         &mut cancel,
                     )
                     .await?;
-                    let surface =
+                    let surface = if external_primary
+                        && let Some(surface) = canvas::external_fill(&surfaces, &command).await?
+                    {
+                        surface
+                    } else {
+                        if external_primary && let Some(primary) = surfaces.get(&0) {
+                            primary.inner.write().await.materialize()?;
+                            external_primary = false;
+                        }
                         canvas::render_fill(&surfaces, &command, pattern.as_ref(), mask.as_ref())
-                            .await?;
+                            .await?
+                    };
                     notify_surface(
                         &frame_sender,
                         connection_generation,
@@ -2788,8 +2871,18 @@ where
                         &mut cancel,
                     )
                     .await?;
-                    let surface =
-                        canvas::render_copy(&surfaces, &command, &source, mask.as_ref()).await?;
+                    let surface = if external_primary
+                        && let Some(surface) =
+                            canvas::external_copy(&surfaces, &command, &source).await?
+                    {
+                        surface
+                    } else {
+                        if external_primary && let Some(primary) = surfaces.get(&0) {
+                            primary.inner.write().await.materialize()?;
+                            external_primary = false;
+                        }
+                        canvas::render_copy(&surfaces, &command, &source, mask.as_ref()).await?
+                    };
                     notify_surface(
                         &frame_sender,
                         connection_generation,
