@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use oxide_spice_codecs::{
     DecodeLimits, DecodedGlzImage, DecodedImage, DecodedJpeg, DecodedPixels, DecodedVideoFrame,
-    GlzErrorKind, LzImageType, SpiceVideoCodec, SpiceVideoDecoder, decode_glz_with_cancel,
-    decode_jpeg_with_cancel, decode_lz_with_cancel, decode_lz4_with_cancel,
+    DisplayPicture, GlzErrorKind, LzImageType, SpiceVideoCodec, SpiceVideoDecoder, VideoSurface,
+    decode_glz_with_cancel, decode_jpeg_with_cancel, decode_lz_with_cancel, decode_lz4_with_cancel,
     decode_quic_with_cancel, inflate_zlib_exact_with_cancel,
 };
 use oxide_spice_protocol::{
@@ -118,6 +118,14 @@ impl std::fmt::Debug for SurfaceHandle {
 }
 
 impl SurfaceHandle {
+    pub async fn external_video(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        self.inner
+            .read()
+            .await
+            .external
+            .as_ref()
+            .map(|v| v.handle())
+    }
     /// Identifies the independently linked Display channel that owns this surface.
     pub const fn display_channel_id(&self) -> u8 {
         self.display_channel_id
@@ -149,6 +157,7 @@ impl SurfaceHandle {
     ) -> Self {
         let budget = surface_budget();
         let data = SurfaceData {
+            external: None,
             width,
             height,
             format: SurfaceFormat::Xrgb32,
@@ -169,11 +178,18 @@ impl SurfaceHandle {
     /// Copies the current full surface under an asynchronous, bounded-duration read lock.
     pub async fn snapshot(&self) -> Result<FrameSnapshot, ClientError> {
         let surface = self.inner.read().await;
+        let pixels = if let Some(source) = &surface.external {
+            source
+                .read_rgba()
+                .map_err(|_| protocol_value_error("video readback"))?
+        } else {
+            surface.pixel_bytes().to_vec()
+        };
         Ok(FrameSnapshot {
             width: self.width,
             height: self.height,
             format: PixelFormat::Rgba8,
-            pixels: surface.pixel_bytes().to_vec(),
+            pixels,
         })
     }
 
@@ -181,6 +197,18 @@ impl SurfaceHandle {
     pub async fn snapshot_region(&self, region: Rect) -> Result<FrameSnapshot, ClientError> {
         let surface = self.inner.read().await;
         let bounds = surface.rect_bounds(region)?;
+        let cpu;
+        let bytes = if let Some(source) = &surface.external {
+            cpu = source
+                .read_rgba()
+                .map_err(|_| protocol_value_error("video readback"))?;
+            if cpu.len() != surface.allocated_bytes {
+                return Err(protocol_value_error("video layout"));
+            }
+            &cpu[..]
+        } else {
+            surface.pixel_bytes()
+        };
         let row_bytes = bounds
             .width
             .checked_mul(4)
@@ -191,7 +219,7 @@ impl SurfaceHandle {
         let mut pixels = Vec::with_capacity(output_bytes);
         for row in bounds.y..bounds.y + bounds.height {
             let start = surface.pixel_offset(bounds.x, row)?;
-            pixels.extend_from_slice(&surface.pixel_bytes()[start..start + row_bytes]);
+            pixels.extend_from_slice(&bytes[start..start + row_bytes]);
         }
         Ok(FrameSnapshot {
             width: u32::try_from(bounds.width)
@@ -382,6 +410,7 @@ pub(crate) async fn next_frame(receiver: &mut FrameReceiver) -> Result<FrameEven
 
 /// Mutable backing storage owned by the Display socket task.
 struct SurfaceData {
+    external: Option<Arc<dyn VideoSurface>>,
     width: u32,
     height: u32,
     format: SurfaceFormat,
@@ -412,7 +441,7 @@ struct VideoDecodeCommand {
     expected_width: u32,
     expected_height: u32,
     response: oneshot::Sender<
-        Result<Option<(DecodedVideoFrame, u32)>, oxide_spice_codecs::VideoDecodeError>,
+        Result<Option<(DisplayPicture, u32)>, oxide_spice_codecs::VideoDecodeError>,
     >,
 }
 
@@ -447,7 +476,7 @@ impl VideoDecoderWorker {
                     }
                     let decode_cancelled = worker_cancelled.clone();
                     decoder.set_packet_time(command.time);
-                    let result = decoder.decode(
+                    let result = decoder.display(
                         &command.packet,
                         command.expected_width,
                         command.expected_height,
@@ -477,7 +506,7 @@ impl VideoDecoderWorker {
         time: u32,
         expected_width: u32,
         expected_height: u32,
-    ) -> Result<Option<(DecodedVideoFrame, u32)>, ClientError> {
+    ) -> Result<Option<(DisplayPicture, u32)>, ClientError> {
         let (response, decoded) = oneshot::channel();
         self.commands
             .send(VideoDecodeCommand {
@@ -794,6 +823,19 @@ impl SurfaceBudget {
 }
 
 impl SurfaceData {
+    fn materialize(&mut self) -> Result<(), ClientError> {
+        if let Some(source) = &self.external {
+            let rgba = source
+                .read_rgba()
+                .map_err(|_| protocol_value_error("video readback"))?;
+            if rgba.len() != self.allocated_bytes {
+                return Err(protocol_value_error("video layout"));
+            }
+            self.pixels = rgba_bytes_into_words(rgba);
+            self.external = None;
+        }
+        Ok(())
+    }
     /// Exposes the aligned surface backing store as RGBA bytes for raster decoders.
     fn pixel_bytes(&self) -> &[u8] {
         bytemuck::cast_slice(&self.pixels)
@@ -820,6 +862,7 @@ impl SurfaceData {
             height: create.height,
             format: create.format,
             pixels: vec![0; pixel_bytes / 4],
+            external: None,
             budget,
             allocated_bytes: pixel_bytes,
         })
@@ -2204,6 +2247,7 @@ where
     let mut control = ControlState::new();
     let mut surfaces: HashMap<u32, SurfaceHandle> = HashMap::new();
     let mut streams: HashMap<u32, StreamRuntime> = HashMap::new();
+    let mut external_primary = false;
     let mut caches = ImageCaches::default();
     let mut graphics_epoch = 1_u64;
     let mut topology = DisplayTopology {
@@ -2274,6 +2318,32 @@ where
             }
             if handle_channel_wait(&progress, identity, serial, &mut cancel, &message).await? {
                 continue;
+            }
+            // Raster commands can read their source from the primary even when
+            // the destination is a cache or an off-screen surface.
+            if external_primary
+                && matches!(
+                    message.header.message_type,
+                    display_server::DRAW_FILL
+                        | display_server::DRAW_OPAQUE
+                        | display_server::DRAW_COPY
+                        | display_server::DRAW_BLEND
+                        | display_server::DRAW_BLACKNESS
+                        | display_server::DRAW_WHITENESS
+                        | display_server::DRAW_INVERS
+                        | display_server::DRAW_ROP3
+                        | display_server::DRAW_STROKE
+                        | display_server::DRAW_TEXT
+                        | display_server::DRAW_TRANSPARENT
+                        | display_server::DRAW_ALPHA_BLEND
+                        | display_server::COPY_BITS
+                        | display_server::DRAW_COMPOSITE
+                )
+            {
+                if let Some(primary) = surfaces.get(&0) {
+                    primary.inner.write().await.materialize()?;
+                }
+                external_primary = false;
             }
             match message.header.message_type {
                 display_server::MODE => {
@@ -2522,29 +2592,56 @@ where
                     if let Some((image, pts)) = image {
                         let surface = surface_for_update(&surfaces, create.surface_id)?;
                         let bounds = image_rect_bounds(destination, surface.width, surface.height)?;
-                        let width = image.width as usize;
-                        if width == 0
-                            || image.height == 0
-                            || width
-                                .checked_mul(image.height as usize)
-                                .and_then(|n| n.checked_mul(4))
-                                != Some(image.rgba.len())
-                        {
-                            return Err(protocol_value_error("stream source dimensions"));
-                        }
-                        let columns = if width == bounds.width {
-                            Vec::new()
-                        } else {
-                            (0..bounds.width)
-                                .map(|x| x * width / bounds.width * 4)
-                                .collect()
+                        let image = match image {
+                            DisplayPicture::External(source)
+                                if create.surface_id == 0
+                                    && matches!(create.clip, StreamClip::None)
+                                    && bounds.x == 0
+                                    && bounds.y == 0
+                                    && (bounds.width, bounds.height)
+                                        == (surface.width as usize, surface.height as usize)
+                                    && source.size() == (surface.width, surface.height) =>
+                            {
+                                let mut data = surface.inner.write().await;
+                                data.external = Some(source);
+                                data.pixels = Vec::new();
+                                external_primary = true;
+                                None
+                            }
+                            DisplayPicture::External(source) => {
+                                let (width, height) = source.size();
+                                Some(DecodedVideoFrame {
+                                    width,
+                                    height,
+                                    rgba: source
+                                        .read_rgba()
+                                        .map_err(|_| protocol_value_error("video readback"))?,
+                                })
+                            }
+                            DisplayPicture::Cpu(p) => Some(p),
                         };
-                        surface.inner.write().await.blit_stream_frame(
-                            bounds,
-                            &create.clip,
-                            &image,
-                            &columns,
-                        )?;
+                        if let Some(image) = image {
+                            let width = image.width as usize;
+                            if width == 0
+                                || image.height == 0
+                                || width
+                                    .checked_mul(image.height as usize)
+                                    .and_then(|n| n.checked_mul(4))
+                                    != Some(image.rgba.len())
+                            {
+                                return Err(protocol_value_error("stream source dimensions"));
+                            }
+                            let columns = if width == bounds.width {
+                                Vec::new()
+                            } else {
+                                (0..bounds.width)
+                                    .map(|x| x * width / bounds.width * 4)
+                                    .collect()
+                            };
+                            let mut data = surface.inner.write().await;
+                            data.materialize()?;
+                            data.blit_stream_frame(bounds, &create.clip, &image, &columns)?;
+                        }
                         notify_surface_at(
                             Some(pts),
                             &frame_sender,

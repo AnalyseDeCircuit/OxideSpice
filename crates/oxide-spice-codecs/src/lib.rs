@@ -37,5 +37,6 @@ pub use quic::{
     DecodedQuicImage, QuicError, QuicErrorKind, QuicImageType, decode_quic_with_cancel,
 };
 pub use video::{DecodedVideoFrame, SpiceVideoCodec, SpiceVideoDecoder, VideoDecodeError};
+pub use video::{DisplayPicture, VideoSurface};
 pub use video::{StreamDecoder, VideoDecoderFactory, register_video_factory, supports_video_codec};
 pub use zlib::{ZlibError, ZlibErrorKind, inflate_zlib_exact_with_cancel};

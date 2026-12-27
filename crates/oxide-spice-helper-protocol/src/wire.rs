@@ -867,6 +867,13 @@ pub struct HelperGraphicsDevice {
     rename_all_fields = "camelCase"
 )]
 pub enum HelperEvent {
+    /// Only on an in-process channel. The boxed frame preserves ordering,
+    /// timestamps and coalescing identity but contains no CPU payload.
+    #[serde(skip)]
+    NativeFrame {
+        metadata: Box<HelperEvent>,
+        image: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+    },
     MigrationTicketRequired {
         request_id: u64,
         host: String,

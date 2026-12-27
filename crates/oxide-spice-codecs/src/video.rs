@@ -47,9 +47,32 @@ pub enum VideoDecodeError {
 #[cfg(feature = "video-gstreamer")]
 mod gst_backend;
 
+/// An in-process, immutable full video picture. No handle is serialized.
+pub trait VideoSurface: Send + Sync {
+    fn size(&self) -> (u32, u32);
+    fn read_rgba(&self) -> Result<Vec<u8>, VideoDecodeError>;
+    fn handle(&self) -> std::sync::Arc<dyn std::any::Any + Send + Sync>;
+}
+
+pub enum DisplayPicture {
+    Cpu(DecodedVideoFrame),
+    External(std::sync::Arc<dyn VideoSurface>),
+}
+
 /// A dedicated helper can supply its own decoder without making the client
 /// link platform-specific media libraries. Each worker owns one stream.
 pub trait StreamDecoder {
+    fn display(
+        &mut self,
+        packet: &[u8],
+        width: u32,
+        height: u32,
+        limits: DecodeLimits,
+        cancelled: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<Option<DisplayPicture>, VideoDecodeError> {
+        self.decode(packet, width, height, limits, cancelled)
+            .map(|p| p.map(DisplayPicture::Cpu))
+    }
     fn decode(
         &mut self,
         packet: &[u8],
@@ -226,6 +249,43 @@ impl SpiceVideoDecoder {
             return hw.output_time;
         }
         current
+    }
+
+    pub fn display<F>(
+        &mut self,
+        packet: &[u8],
+        w: u32,
+        h: u32,
+        limits: DecodeLimits,
+        cancelled: F,
+    ) -> Result<Option<DisplayPicture>, VideoDecodeError>
+    where
+        F: Fn() -> bool + Send + Sync + Clone + 'static,
+    {
+        if let DecoderBackend::External(decoder) = &mut self.backend {
+            let len = validate_frame_bound(w, h, limits)?;
+            if cancelled() {
+                return Err(VideoDecodeError::Cancelled);
+            }
+            let frame = decoder.display(packet, w, h, limits, &cancelled)?;
+            if cancelled() {
+                return Err(VideoDecodeError::Cancelled);
+            }
+            match &frame {
+                Some(DisplayPicture::External(surface)) if surface.size() != (w, h) => {
+                    return Err(VideoDecodeError::UnsupportedPixelLayout);
+                }
+                Some(DisplayPicture::Cpu(p))
+                    if p.rgba.len() != len || (p.width, p.height) != (w, h) =>
+                {
+                    return Err(VideoDecodeError::UnsupportedPixelLayout);
+                }
+                _ => {}
+            }
+            return Ok(frame);
+        }
+        self.decode(packet, w, h, limits, cancelled)
+            .map(|p| p.map(DisplayPicture::Cpu))
     }
 
     /// Decodes one complete SPICE stream packet and returns the newest presentation frame.

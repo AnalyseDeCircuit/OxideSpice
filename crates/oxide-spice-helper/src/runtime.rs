@@ -1987,6 +1987,31 @@ async fn publish_frame(
     }
     let surface_width = frame.surface.width();
     let surface_height = frame.surface.height();
+    if events.in_process()
+        && let Some(image) = frame.surface.external_video().await
+    {
+        return Ok(events.send_frame(HelperEvent::NativeFrame {
+            image,
+            metadata: Box::new(HelperEvent::Frame {
+                multimedia_time: frame.multimedia_time,
+                connection_generation: frame.connection_generation,
+                graphics_epoch: frame.graphics_epoch,
+                display_channel_id: frame.display_channel_id,
+                surface_id: frame.surface_id,
+                surface_width,
+                surface_height,
+                rect: HelperRect {
+                    x: 0,
+                    y: 0,
+                    width: surface_width,
+                    height: surface_height,
+                },
+                full_refresh: true,
+                format: HelperPixelFormat::Rgba8,
+                pixels: Vec::new(),
+            }),
+        })?);
+    }
     let pending = events.pending_surface_frame(
         frame.connection_generation,
         frame.graphics_epoch,

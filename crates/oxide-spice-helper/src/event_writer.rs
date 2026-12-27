@@ -99,6 +99,9 @@ impl EventWriter {
 }
 
 impl EventSender {
+    pub(crate) fn in_process(&self) -> bool {
+        self.async_wake.is_some()
+    }
     pub(crate) fn send_control(&self, event: HelperEvent) -> Result<(), HelperIpcError> {
         let (queue, wake) = &*self.shared;
         let mut queue = queue.lock().map_err(|_| poisoned_queue_error())?;
@@ -169,7 +172,7 @@ impl EventSender {
             .iter()
             .rev()
             .take_while(|queued| queued.written.is_none() && is_frame(&queued.event))
-            .find_map(|queued| match &queued.event {
+            .find_map(|queued| match metadata(&queued.event) {
                 HelperEvent::Frame {
                     connection_generation: old_generation,
                     graphics_epoch: old_epoch,
@@ -288,8 +291,14 @@ async fn forward_channel_events(
     }
 }
 
+fn metadata(event: &HelperEvent) -> &HelperEvent {
+    match event {
+        HelperEvent::NativeFrame { metadata, .. } => metadata,
+        _ => event,
+    }
+}
 fn is_frame(event: &HelperEvent) -> bool {
-    matches!(event, HelperEvent::Frame { .. })
+    matches!(metadata(event), HelperEvent::Frame { .. })
 }
 
 fn rect_contains(outer: HelperRect, inner: HelperRect) -> bool {
@@ -312,7 +321,7 @@ fn rect_contains(outer: HelperRect, inner: HelperRect) -> bool {
 }
 
 fn replaces_frame(previous: &HelperEvent, incoming: &HelperEvent) -> bool {
-    match (previous, incoming) {
+    match (metadata(previous), metadata(incoming)) {
         (
             HelperEvent::Frame {
                 connection_generation: old_generation,
@@ -451,7 +460,31 @@ mod tests {
         };
         sender.send_frame(frame(0, 10)).unwrap();
         sender.send_frame(frame(1, 20)).unwrap();
+        let retained = Arc::new(23_u8);
+        sender
+            .send_frame(HelperEvent::NativeFrame {
+                metadata: Box::new(frame(0, 23)),
+                image: retained.clone(),
+            })
+            .unwrap();
+        assert_eq!(
+            sender.pending_surface_frame(1, 1, 0, 0).unwrap(),
+            Some((
+                HelperRect {
+                    x: 0,
+                    y: 0,
+                    width: 1,
+                    height: 1
+                },
+                true
+            ))
+        );
         sender.send_frame(frame(0, 30)).unwrap();
+        assert_eq!(
+            Arc::strong_count(&retained),
+            1,
+            "superseded decoder sample still retained"
+        );
         sender
             .send_control(HelperEvent::KeyboardModifiers { bits: 0 })
             .unwrap();
